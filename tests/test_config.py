@@ -10,7 +10,7 @@ from job_assistant.env import load_project_env
 
 def test_config_validation_accepts_default_preferences():
     preferences = load_preferences()
-    assert preferences.run.pages_per_query == 1
+    assert preferences.run.pages_per_query * preferences.sources.headhunter.per_page == 300
     assert not hasattr(preferences.queries, "excluded_target_titles")
     assert not hasattr(preferences.blockers, "citizenship_patterns")
     assert preferences.sources.linkedin.enabled is True

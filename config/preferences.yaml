@@ -1,6 +1,6 @@
 run:
   shortlist_size: 50
-  pages_per_query: 1
+  pages_per_query: 3
   request_timeout_seconds: 30
   request_delay_seconds: 0.5
   max_retries: 3
