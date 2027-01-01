@@ -3,12 +3,12 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
-
 from job_assistant.config import load_preferences
 from job_assistant.filters import apply_filters
 from job_assistant.models import NormalizedVacancy
 from job_assistant.normalize import normalize_record
 from job_assistant.role_relevance import title_prefilter_matches
+
 from tests.fixtures.vacancy_records import BUSINESS_ANALYST
 
 TARGET_TITLE_VARIANTS = (
@@ -51,7 +51,7 @@ def test_target_title_variants_pass_headhunter_prefilter_and_role_relevance(titl
     preferences = load_preferences()
 
     assert title_prefilter_matches(title, preferences.role_relevance.relevant_title_keywords)
-    vacancy = normalize_record({**BUSINESS_ANALYST, "jobTitle": title}, "Business Analyst", preferences)
+    vacancy = normalize_record({**BUSINESS_ANALYST, "name": title}, "Business Analyst", preferences)
 
     assert vacancy is not None
     filtered = apply_filters([vacancy], preferences)[0]
@@ -90,7 +90,7 @@ def test_non_target_analyst_and_engineering_titles_do_not_match_target_titles(ti
     preferences = load_preferences()
 
     assert not title_prefilter_matches(title, preferences.role_relevance.relevant_title_keywords)
-    vacancy = normalize_record({**BUSINESS_ANALYST, "jobTitle": title}, "Business Analyst", preferences)
+    vacancy = normalize_record({**BUSINESS_ANALYST, "name": title}, "Business Analyst", preferences)
 
     assert vacancy is not None
     filtered = apply_filters([vacancy], preferences)[0]
@@ -99,7 +99,7 @@ def test_non_target_analyst_and_engineering_titles_do_not_match_target_titles(ti
 
 def test_product_manager_remains_eligible_but_low_priority():
     preferences = load_preferences()
-    vacancy = normalize_record({**BUSINESS_ANALYST, "jobTitle": "Product Manager"}, "Product Manager", preferences)
+    vacancy = normalize_record({**BUSINESS_ANALYST, "name": "Product Manager"}, "Product Manager", preferences)
 
     assert vacancy is not None
     filtered = apply_filters([vacancy], preferences)[0]

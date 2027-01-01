@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import httpx
 import pytest
-
 from job_assistant.config import load_preferences
 from job_assistant.connectors.headhunter import HeadHunterConnector, _build_headers, _extract_records
 from job_assistant.filters import _active_company_exclusion, apply_filters
@@ -10,6 +9,7 @@ from job_assistant.headhunter_state import RESPONSE_METADATA, successful_observa
 from job_assistant.models import BatchStats
 from job_assistant.normalize import normalize_records
 from job_assistant.scoring import score_vacancies
+
 from tests.fixtures.headhunter_records import HEADHUNTER_RESPONSE
 
 
@@ -440,6 +440,29 @@ def test_failure_in_one_hh_query_prevents_replacement_of_whole_snapshot(paginate
     raw, stats = run(Pages())
     assert len(raw) == 1
     assert not stats.complete
+
+
+def test_hh_request_overlap_preserves_memberships_while_sharing_detail(paginated_connector):
+    preferences, requests, run = paginated_connector
+    preferences.sources.headhunter.search_strings = ["Business Analyst", "Business Analyst", "Systems Analyst"]
+    raw, stats = run([search_page(0, 1, ["1"])])
+    assert stats.complete and not stats.errors
+    assert [item["query"] for item in raw] == ["Business Analyst", "Systems Analyst"]
+    assert len(requests) == stats.requests_made == 3
+    assert all(successful_observation(item) is not None for item in raw)
+
+
+@pytest.mark.parametrize("where", ["page", "detail"])
+def test_hh_unauthorized_stops_without_attempting_other_queries(paginated_connector, where):
+    preferences, requests, run = paginated_connector
+    preferences.sources.headhunter.search_strings = ["Business Analyst", "Systems Analyst"]
+    if where == "page":
+        _, stats = run([401])
+    else:
+        _, stats = run([search_page(0, 2, ["1", "2"])], detail_failure=401)
+    assert stats.access_blocked and not stats.complete
+    assert any("authentication_required" in error for error in stats.errors)
+    assert len(requests) == (1 if where == "page" else 2)
 
 
 def test_hh_without_enabled_samples_is_a_skip(monkeypatch, tmp_path):

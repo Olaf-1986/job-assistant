@@ -1,18 +1,17 @@
 from __future__ import annotations
 
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import typer
-from typer.testing import CliRunner
-
 from job_assistant.cli import app, qf_app
 from job_assistant.config import load_preferences
 from job_assistant.email_ingestion import sync_email_alerts
 from job_assistant.headhunter_state import RESPONSE_METADATA, observed_hh_detail
+from job_assistant.linkedin_fetch import fetch_pending_linkedin
 from job_assistant.linkedin_types import LinkedInFetchError, LinkedInStopRun
 from job_assistant.models import BatchStats
 from job_assistant.paths import output_paths
@@ -23,6 +22,8 @@ from job_assistant.shortlist_history import defer_shortlist_publication
 from job_assistant.telegram_ingestion import TelegramFetchResult, TelegramSourceReport
 from job_assistant.telegram_parser import parse_telegram_message
 from job_assistant.utils import read_json_strict, write_json
+from typer.testing import CliRunner
+
 from tests.fixtures.headhunter_records import REMOTE_BA
 from tests.fixtures.telegram_messages import ORDINARY_VACANCY
 from tests.test_email_ingestion import FakeIMAP, fixture
@@ -66,6 +67,7 @@ def test_email_hh_updates_same_id_only_after_complete_success(monkeypatch, prefe
             full_refresh=True,
             imap_factory=lambda *args: FakeIMAP({"1": fixture("gmail_job_alert_multipart.eml")}),
             hh_lookup=lambda job_id: (fresh, stats),
+            headhunter_snapshot=kwargs.get("headhunter_snapshot"),
         )
 
     monkeypatch.setattr("job_assistant.cli.sync_email_alerts", email_sync)
@@ -102,6 +104,19 @@ def seed_sources(preferences):
                         "Document functional requirements and acceptance criteria for a new software product."
                     ),
                 }
+            }
+        ],
+    )
+    write_json(
+        paths["email_candidates"],
+        [
+            {
+                "source": "linkedin",
+                "external_id": "9001",
+                "canonical_url": "https://www.linkedin.com/jobs/view/9001",
+                "received_at": now,
+                "email_received_at": [now],
+                "status": "processed",
             }
         ],
     )
@@ -247,10 +262,15 @@ def test_fetch_all_prefers_newer_search_detail_over_replayed_email(monkeypatch, 
     search = hh_observation("New search description", "2026-01-02T00:00:00+00:00", "search")
     email = hh_observation("Replayed old email description", "2026-01-01T00:00:00+00:00")
     monkeypatch.setattr("job_assistant.cli._fetch_source", lambda *a, **kw: ([search], BatchStats(), None))
-    monkeypatch.setattr(
-        "job_assistant.cli.sync_email_alerts",
-        lambda *a, **kw: SimpleNamespace(headhunter_raw=[email], candidates=[], stats=BatchStats()),
-    )
+
+    def replay(preferences, **kwargs):
+        from job_assistant.email_ingestion import _write_email_outputs
+
+        assert kwargs["headhunter_snapshot"] == [search]
+        _write_email_outputs(preferences, [], {}, [email], kwargs["headhunter_snapshot"])
+        return SimpleNamespace(headhunter_raw=[email], candidates=[], stats=BatchStats())
+
+    monkeypatch.setattr("job_assistant.cli.sync_email_alerts", replay)
     for _ in range(2):
         result = runner.invoke(app, ["fetch-all"])
         assert result.exit_code == 0, result.output
@@ -272,6 +292,51 @@ def test_qf_canonical_scope_and_separate_source_views(monkeypatch, preferences, 
     for key, url in {"hh": "hh.ru/vacancy/", "li": "linkedin.com/jobs/view/9001", "tg": "t.me/"}.items():
         assert (url in canonical) == (source in ("all", key))
         assert url in paths[f"{expected[key]}_shortlist"].read_text()
+
+
+@pytest.mark.parametrize("source", ["all", "li"])
+def test_qf_rechecks_older_linkedin_entries_when_canonical_scope_includes_them(monkeypatch, preferences, source):
+    paths = seed_sources(preferences)
+    saved = read_json_strict(paths["manual_imports"])
+    saved[0]["record"]["published_at"] = (datetime.now(UTC) - timedelta(days=21)).isoformat()
+    write_json(paths["manual_imports"], saved)
+    rebuild_from_authoritative_sources(preferences)
+    url = "https://www.linkedin.com/jobs/view/9001"
+    assert url in paths["combined_shortlist"].read_text()
+    mock_qf_sources(monkeypatch, preferences, None)
+    opened = []
+
+    def page_fetcher(page_url):
+        opened.append(page_url)
+        return (
+            "<html><body><main><h1>Business Analyst</h1><p>No longer accepting applications</p></main></body></html>",
+            "Business Analyst",
+        )
+
+    def linkedin_fetch_with_fixture(preferences, **kwargs):
+        assert kwargs["pending_since_days"] == 7
+        return fetch_pending_linkedin(preferences, **kwargs, page_fetcher=page_fetcher, sleeper=lambda _: None)
+
+    monkeypatch.setattr("job_assistant.cli.fetch_pending_linkedin", linkedin_fetch_with_fixture)
+    result = runner.invoke(app, ["qf", "1w", source, "25", "--include-seen"])
+    assert result.exit_code == 0, result.output
+    assert opened == [url]
+    assert url not in paths["combined_shortlist"].read_text()
+    saved_status = read_json_strict(paths["manual_imports"])[0]["record"].get("linkedin_status")
+    assert saved_status == "expired"
+
+
+@pytest.mark.parametrize("closure", [{"archived": True}, {"__hh_unavailable": True}])
+def test_saved_headhunter_closure_survives_rebuild_without_losing_raw_record(preferences, closure):
+    paths = seed_sources(preferences)
+    raw = read_json_strict(paths["raw"])
+    raw[0]["record"].update(closure)
+    write_json(paths["raw"], raw)
+    for _ in range(2):
+        rebuild_from_authoritative_sources(preferences)
+        assert "https://hh.ru/vacancy/123" not in paths["combined_shortlist"].read_text()
+        assert "https://hh.ru/vacancy/123" not in paths["headhunter_shortlist"].read_text()
+        assert read_json_strict(paths["raw"])[0]["record"]["name"] == raw[0]["record"]["name"]
 
 
 def test_source_specific_qf_failure_publishes_only_selected_saved_fallback(monkeypatch, preferences):
@@ -369,7 +434,7 @@ def test_qf_storage_failure_stops_other_stages_and_final_build(monkeypatch, pref
     assert "qf: partial" not in result.output
 
 
-@pytest.mark.parametrize("store", ["raw", "manual_imports", "telegram_raw", "rvc_raw"])
+@pytest.mark.parametrize("store", ["raw", "manual_imports", "telegram_raw"])
 def test_qf_damaged_store_is_fatal_and_does_not_overwrite_reports(monkeypatch, preferences, store):
     paths = seed_sources(preferences)
     calls = mock_qf_sources(monkeypatch, preferences, LinkedInFetchError("source unavailable"))

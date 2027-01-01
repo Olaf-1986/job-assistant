@@ -1,16 +1,14 @@
 from __future__ import annotations
 
 import httpx
-from typer.testing import CliRunner
-
 from job_assistant.cli import app
 from job_assistant.config import load_preferences
-from job_assistant.deduplicate import deduplicate_vacancies
 from job_assistant.filters import apply_filters
 from job_assistant.normalize import normalize_records
-from job_assistant.scoring import score_vacancies
+from job_assistant.paths import output_paths
 from job_assistant.sources import SourceStatus, already_succeeded_today, load_statuses
-from job_assistant.utils import read_json
+from job_assistant.utils import read_json, write_json
+from typer.testing import CliRunner
 
 runner = CliRunner()
 
@@ -18,15 +16,32 @@ runner = CliRunner()
 def test_default_sources_include_headhunter_and_explicit_linkedin_processing():
     preferences = load_preferences()
     assert preferences.sources.headhunter.mode == "api_search"
-    assert preferences.sources.jooble.requires_env == ["JOOBLE_API_KEY"]
-    assert preferences.sources.greenhouse.enabled is False
-    assert preferences.sources.lever.enabled is False
     assert preferences.sources.email.enabled is True
     assert preferences.sources.email.mode == "imap_read_only"
     assert preferences.sources.email.requires_env == ["EMAIL_IMAP_USER", "EMAIL_IMAP_APP_PASSWORD"]
     assert preferences.sources.linkedin.enabled is True
     assert preferences.sources.linkedin.mode == "manual_or_explicit_playwright"
     assert preferences.sources.linkedin.manual_run_only is True
+
+
+def test_source_modes_without_explicit_mode():
+    sources = load_preferences().sources
+    for config, expected in [(sources.email, "imap_read_only"), (sources.linkedin, "manual_or_explicit_playwright")]:
+        assert type(config).model_validate(config.model_dump(exclude={"mode"})).mode == expected
+
+
+def test_status_rewrite_omits_retired_source_and_company_list(tmp_path):
+    from job_assistant.sources import status_path, write_statuses
+
+    preferences = load_preferences()
+    preferences.outputs.directory = str(tmp_path)
+    path = status_path(preferences)
+    write_json(path, {"lever": {}, "headhunter": {"company_list_status": "empty_company_list", "records": 3}})
+    write_statuses(preferences, load_statuses(preferences))
+    saved = read_json(path)
+    assert set(saved) == {"headhunter", "email", "linkedin", "telegram"}
+    assert "company_list_status" not in saved["headhunter"]
+    assert saved["headhunter"]["records"] == 3
 
 
 def test_email_credential_status_requires_both_nonempty_credentials(monkeypatch, tmp_path):
@@ -64,83 +79,6 @@ def test_telegram_status_requires_all_local_credentials(monkeypatch, tmp_path):
     assert load_statuses(preferences)["telegram"].credential_status == "present"
 
 
-def test_jooble_incomplete_description_normalizes_for_manual_review():
-    preferences = load_preferences()
-    vacancies = normalize_records(
-        [
-            {
-                "query": "Business Analyst",
-                "record": {
-                    "__source": "jooble",
-                    "id": 1,
-                    "title": "Business Analyst",
-                    "company": "Acme",
-                    "location": "Remote",
-                    "snippet": "Requirements and BPMN",
-                    "link": "https://example.test/job",
-                },
-            }
-        ],
-        preferences,
-    )
-    assert vacancies[0].source == "jooble"
-    assert vacancies[0].description_completeness == "incomplete"
-    assert any("manual review" in warning for warning in vacancies[0].warnings)
-
-
-def test_feed_source_normalizers_cover_arbeitnow_greenhouse_and_lever():
-    preferences = load_preferences()
-    records = [
-        {
-            "query": "arbeitnow_feed",
-            "record": {
-                "__source": "arbeitnow",
-                "slug": "ba",
-                "title": "Requirements Engineer",
-                "company_name": "Werk",
-                "location": "Berlin",
-                "remote": True,
-                "visa_sponsorship": False,
-                "description": "<p>Requirements analysis and BPMN for APIs.</p>",
-                "url": "https://arbeitnow.test/ba",
-            },
-        },
-        {
-            "query": "greenhouse_feed",
-            "record": {
-                "__source": "greenhouse",
-                "__company": "Example",
-                "__board_token": "example",
-                "id": 2,
-                "title": "System Analyst",
-                "content": "<p>Requirements and UML documentation.</p>",
-                "absolute_url": "https://boards.test/job",
-                "offices": [{"name": "Tbilisi"}],
-                "departments": [{"name": "Product"}],
-            },
-        },
-        {
-            "query": "lever_feed",
-            "record": {
-                "__source": "lever",
-                "__company": "Example",
-                "__site": "example",
-                "__region": "eu",
-                "id": "p1",
-                "text": "Integration Analyst",
-                "descriptionPlain": "API integrations and requirements analysis.",
-                "hostedUrl": "https://jobs.lever.co/example/p1",
-                "categories": {"location": "Remote", "commitment": "Full-time", "team": "Product"},
-            },
-        },
-    ]
-    vacancies = normalize_records(records, preferences)
-    assert {vacancy.source for vacancy in vacancies} == {"arbeitnow", "greenhouse", "lever"}
-    assert vacancies[0].source_metadata["remote"] is True
-    assert vacancies[1].source_company_identifier == "example"
-    assert vacancies[2].apply_url == "https://jobs.lever.co/example/p1"
-
-
 def test_adjacent_role_with_explicit_analyst_duties_requires_review():
     preferences = load_preferences()
     vacancies = normalize_records(
@@ -148,12 +86,10 @@ def test_adjacent_role_with_explicit_analyst_duties_requires_review():
             {
                 "query": "feed",
                 "record": {
-                    "__source": "jooble",
-                    "id": "x",
+                    "__source": "manual",
+                    "manual_source": "manual",
                     "title": "Operations Specialist",
-                    "company": "Acme",
-                    "snippet": "Requirements analysis, BPMN, UML and API integration",
-                    "link": "https://example.test/x",
+                    "text": "Requirements analysis, BPMN, UML and API integration",
                 },
             }
         ],
@@ -202,8 +138,7 @@ def test_manual_import_command_does_not_make_http_requests(tmp_path, monkeypatch
     assert manual[0]["record"]["__source"] == "linkedin"
 
 
-def test_daily_guard_and_force_warning(monkeypatch, tmp_path):
-    preferences = load_preferences()
+def test_daily_guard():
     status = SourceStatus(
         source="headhunter", enabled=True, mode="api_search", last_successful_run="2099-01-01T00:00:00+00:00"
     )
@@ -212,59 +147,19 @@ def test_daily_guard_and_force_warning(monkeypatch, tmp_path):
     status.last_successful_run = f"{today}T00:00:00+00:00"
     assert already_succeeded_today(status) is True
 
-    preferences = preferences.model_copy(
-        update={"outputs": preferences.outputs.model_copy(update={"directory": str(tmp_path / "output")})}
-    )
-    monkeypatch.setattr("job_assistant.cli.load_preferences", lambda: preferences)
-    monkeypatch.setenv("JOOBLE_API_KEY", "")
-    result = runner.invoke(app, ["fetch", "--source", "jooble", "--force"])
-    assert "disabled" in result.output
 
-
-def test_cross_source_duplicate_merges_sources_but_distinct_locations_remain():
+def test_fetch_rejects_unsupported_source_and_preserves_headhunter_snapshot(monkeypatch, tmp_path):
     preferences = load_preferences()
-    raw = [
-        {
-            "query": "Business Analyst",
-            "record": {
-                "__source": "jooble",
-                "id": "1",
-                "title": "Business Analyst",
-                "company": "Acme",
-                "location": "Remote",
-                "snippet": "Requirements BPMN",
-                "link": "https://example.test/acme-ba",
-            },
-        },
-        {
-            "query": "greenhouse_feed",
-            "record": {
-                "__source": "greenhouse",
-                "__company": "Acme",
-                "__board_token": "acme",
-                "id": "2",
-                "title": "Business Analyst",
-                "content": "<p>Requirements BPMN and API integrations with richer text.</p>",
-                "absolute_url": "https://example.test/acme-ba",
-                "offices": [{"name": "Remote"}],
-            },
-        },
-        {
-            "query": "lever_feed",
-            "record": {
-                "__source": "lever",
-                "__company": "Acme",
-                "__site": "acme",
-                "id": "3",
-                "text": "Business Analyst",
-                "descriptionPlain": "Requirements BPMN",
-                "hostedUrl": "https://example.test/acme-ba-tbilisi",
-                "categories": {"location": "Tbilisi"},
-            },
-        },
-    ]
-    vacancies = score_vacancies(apply_filters(normalize_records(raw, preferences), preferences), preferences)
-    result, duplicates = deduplicate_vacancies(vacancies)
-    assert duplicates == 1
-    assert len(result) == 2
-    assert {"greenhouse", "jooble"}.issubset(set(result[0].sources))
+    output_dir = tmp_path / "output"
+    preferences.outputs.directory = str(output_dir)
+    paths = output_paths(preferences)
+    write_json(paths["raw"], [{"record": {"__source": "headhunter", "id": "fixture"}}])
+    headhunter_before = paths["raw"].read_bytes()
+    monkeypatch.setattr("job_assistant.cli.load_preferences", lambda: preferences)
+
+    result = runner.invoke(app, ["fetch", "--source", " ArbeitNow ", "--force"])
+
+    assert result.exit_code == 1, result.output
+    assert "This source is no longer supported by fetch." in result.output
+    assert paths["raw"].read_bytes() == headhunter_before
+    assert {path.name for path in output_dir.iterdir()} == {paths["raw"].name}

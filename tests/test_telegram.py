@@ -6,8 +6,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from typer.testing import CliRunner
-
 from job_assistant.cli import app
 from job_assistant.config import Preferences, load_preferences
 from job_assistant.deduplicate import deduplicate_vacancies
@@ -34,6 +32,8 @@ from job_assistant.telegram_client import (
 from job_assistant.telegram_ingestion import TelegramFetchResult, TelegramSourceReport, fetch_telegram
 from job_assistant.telegram_parser import parse_telegram_message
 from job_assistant.utils import read_json, write_json
+from typer.testing import CliRunner
+
 from tests.fixtures.headhunter_records import REMOTE_BA
 from tests.fixtures.telegram_messages import (
     BASE_TIME,
@@ -121,6 +121,25 @@ def test_parser_accepts_vacancy_and_rejects_irrelevant_resume_and_news(tmp_path)
     assert irrelevant.target_records == []
     assert resume.rejection_reason == "candidate_or_resume"
     assert news.rejection_reason == "news_advertising_or_event"
+
+
+@pytest.mark.parametrize("tag", ["#resume", "#RESUME", "#резюме", "#РЕЗЮМЕ"])
+def test_parser_rejects_resume_hashtags_even_in_vacancy_shaped_posts(tmp_path, tag):
+    message = telegram_message(f"{ORDINARY_VACANCY_TEXT}\n{tag}.")
+    result = parse_telegram_message(message, telegram_preferences(tmp_path))
+
+    assert result.rejection_reason == "candidate_or_resume"
+    assert result.vacancy_like is False
+    assert result.candidates == []
+
+
+@pytest.mark.parametrize("text", ["Submit your resume.", "#resume_tips", "#резюме_советы"])
+def test_parser_does_not_block_other_resume_mentions_in_vacancies(tmp_path, text):
+    message = telegram_message(f"{ORDINARY_VACANCY_TEXT}\n{text}")
+    result = parse_telegram_message(message, telegram_preferences(tmp_path))
+
+    assert result.rejection_reason is None
+    assert len(result.target_records) == 1
 
 
 def test_parser_rejects_unlabeled_candidate_profile_and_course_with_vacancy_hashtag(tmp_path):

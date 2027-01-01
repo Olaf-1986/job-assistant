@@ -1,7 +1,6 @@
 from datetime import UTC, datetime
 
 import pytest
-
 from job_assistant.config import load_preferences
 from job_assistant.deduplicate import deduplicate_vacancies
 from job_assistant.export import _shortlist_markdown, export_all, export_shortlist, sorted_shortlist
@@ -93,13 +92,12 @@ def test_location_and_telegram_provenance_remain_visible():
     assert "- Telegram channel: @synthetic_jobs | Telegram post: https://t.me/synthetic_jobs/123" in markdown
 
 
-def test_remote_review_enters_exports_and_counts_but_unknown_mode_and_rvc_review_do_not(tmp_path):
+def test_remote_review_enters_exports_and_counts_but_unknown_mode_does_not(tmp_path):
     preferences = load_preferences()
     preferences.outputs.directory = str(tmp_path)
     remote = vacancy(requires_manual_location_review=True, warnings=["verify Georgia"])
     unknown = vacancy(work_mode=None, requires_manual_location_review=True)
-    unreviewed_rvc = vacancy(source="rvc", requires_manual_location_review=True)
-    records = [remote, unknown, unreviewed_rvc]
+    records = [remote, unknown]
     assert sorted_shortlist(records, 10) == [remote]
     summary = export_all([], records, preferences, BatchStats(), [])
     assert summary["shortlist_count"] == summary["eligible_count"] == 1

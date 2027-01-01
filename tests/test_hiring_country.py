@@ -1,8 +1,8 @@
 import pytest
-
 from job_assistant.config import load_preferences
 from job_assistant.filters import apply_filters
 from job_assistant.normalize import normalize_record
+
 from tests.fixtures.headhunter_records import REMOTE_BA
 
 
@@ -42,7 +42,7 @@ def normalized_with_hiring_text(text, **fields):
 def test_explicit_hiring_country_in_natural_language_controls_salary_model(text, country, low_salary):
     vacancy = normalized_with_hiring_text(text)
     assert vacancy.hiring_country == country
-    assert ("maximum monthly salary is at or below 200000 RUB equivalent" in vacancy.blocker_reasons) is low_salary
+    assert ("maximum monthly salary is below 200000 RUB equivalent" in vacancy.blocker_reasons) is low_salary
 
 
 @pytest.mark.parametrize(
@@ -53,6 +53,10 @@ def test_explicit_hiring_country_in_natural_language_controls_salary_model(text,
         "The employer will not hire you in Georgia.",
         "The employer will hire you in Tbilisi.",
         "The employer will hire you in Georgia or Russia.",
+        "Hiring country: Georgia or Russia.",
+        "Страна найма: Грузия или Россия.",
+        "Hiring country: Georgia, Russia.",
+        "Hiring country: Georgia. Employment will be in Russia.",
         "The employer will hire you in Georgia State.",
         "The employer will hire you in Georgia. You will be employed in Russia.",
     ],
@@ -60,10 +64,16 @@ def test_explicit_hiring_country_in_natural_language_controls_salary_model(text,
 def test_unrelated_negated_or_ambiguous_country_is_not_an_employment_country(text):
     vacancy = normalized_with_hiring_text(text)
     assert vacancy.hiring_country is None
-    assert "maximum monthly salary is at or below 200000 RUB equivalent" in vacancy.blocker_reasons
+    assert "maximum monthly salary is below 200000 RUB equivalent" in vacancy.blocker_reasons
 
 
 def test_structured_hiring_country_precedes_description():
     vacancy = normalized_with_hiring_text("The employer will hire you in Georgia.", hiring_country="Russia")
     assert vacancy.hiring_country == "Russia"
-    assert "maximum monthly salary is at or below 200000 RUB equivalent" in vacancy.blocker_reasons
+    assert "maximum monthly salary is below 200000 RUB equivalent" in vacancy.blocker_reasons
+
+
+def test_structured_country_alternative_is_not_one_tax_jurisdiction():
+    vacancy = normalized_with_hiring_text("", hiring_country="Georgia or Russia")
+    assert vacancy.hiring_country is None
+    assert "maximum monthly salary is below 200000 RUB equivalent" in vacancy.blocker_reasons

@@ -5,7 +5,7 @@ from email.policy import default
 from pathlib import Path
 
 import pytest
-
+from job_assistant.capture import ManualCapturePayload, process_manual_capture
 from job_assistant.config import load_preferences
 from job_assistant.email_ingestion import (
     extract_candidates_from_message,
@@ -13,9 +13,11 @@ from job_assistant.email_ingestion import (
     sync_email_alerts,
     vacancy_url,
 )
+from job_assistant.linkedin_queue import load_queue, open_next_pending
 from job_assistant.models import BatchStats
 from job_assistant.persistence import rebuild_from_authoritative_sources
 from job_assistant.utils import read_json
+
 from tests.fixtures.headhunter_records import HEADHUNTER_RESPONSE
 
 FIXTURES = Path("tests/fixtures")
@@ -24,8 +26,9 @@ FIXTURES = Path("tests/fixtures")
 class FakeIMAP:
     instances: list["FakeIMAP"] = []
 
-    def __init__(self, messages: dict[str, bytes]):
+    def __init__(self, messages: dict[str, bytes], *, validity: bytes | None = b"1"):
         self.messages = messages
+        self.validity = validity
         self.commands: list[tuple] = []
         FakeIMAP.instances.append(self)
 
@@ -36,6 +39,10 @@ class FakeIMAP:
     def select(self, mailbox, readonly=False):
         self.commands.append(("select", mailbox, readonly))
         return "OK", [b""]
+
+    def response(self, name):
+        assert name == "UIDVALIDITY"
+        return name, [self.validity]
 
     def uid(self, command, *args):
         self.commands.append(("uid", command, *args))
@@ -112,7 +119,7 @@ def test_vacancy_url_accepts_only_known_patterns_and_canonicalizes_tracking():
 def test_email_sync_deduplicates_messages_urls_and_is_idempotent(monkeypatch, tmp_path):
     preferences = temp_preferences(tmp_path)
     write_env(tmp_path)
-    monkeypatch.setattr("job_assistant.email_ingestion.ROOT", tmp_path)
+    monkeypatch.setattr("job_assistant.mail.ROOT", tmp_path)
     messages = {"1": fixture("gmail_job_alert_multipart.eml"), "2": fixture("gmail_job_alert_duplicate.eml")}
 
     def factory(host, port):
@@ -129,22 +136,46 @@ def test_email_sync_deduplicates_messages_urls_and_is_idempotent(monkeypatch, tm
     first = sync_email_alerts(preferences, since_days=30, imap_factory=factory, hh_lookup=hh_lookup)
     second = sync_email_alerts(preferences, since_days=30, imap_factory=factory, hh_lookup=hh_lookup)
 
-    candidates = read_json(preferences.outputs.output_dir() / preferences.outputs.email_candidates_file)
+    candidates = load_queue(preferences)
     assert len(candidates) == 2
     assert first.processed_message_count == 2
     assert first.linkedin_queue_count == 1
     assert second.processed_message_count == 0
     assert second.linkedin_queue_count == 1
     assert len(second.headhunter_raw) == 0
-    assert read_json(preferences.outputs.output_dir() / preferences.outputs.email_state_file)[
-        "processed_message_ids"
-    ] == ["<alert-1@example.test>", "<alert-duplicate@example.test>"]
+    state = read_json(preferences.outputs.output_dir() / preferences.outputs.email_state_file)
+    (checkpoint,) = state["mailbox_checkpoints"].values()
+    assert checkpoint["processed_message_ids"] == ["<alert-1@example.test>", "<alert-duplicate@example.test>"]
+
+    linkedin = next(item for item in candidates if item["source"] == "linkedin")
+    assert linkedin["status"] == "pending"
+
+    opened = open_next_pending(preferences, opener=lambda url: (True, None))
+    assert opened["opened"] is True
+    assert opened["url"] == linkedin["canonical_url"]
+    assert opened["candidate"]["status"] == "opened"
+
+    capture = process_manual_capture(
+        preferences,
+        ManualCapturePayload(
+            page_url=linkedin["canonical_url"],
+            document_title="LinkedIn Business Analyst",
+            visible_text="Business Analyst requirements analysis, BPMN and API integrations.",
+            hostname="www.linkedin.com",
+            captured_at="2026-01-02T00:00:00Z",
+            source_label="linkedin",
+        ),
+    )
+    assert capture["queue"]["candidate"]["status"] == "captured"
+    processed = next(item for item in load_queue(preferences) if item["source"] == "linkedin")
+    assert processed["status"] == "processed"
+    assert processed["pipeline_outcome"] in {"shortlisted", "blocked"}
 
 
 def test_email_sync_failed_hh_lookup_writes_candidate_status(monkeypatch, tmp_path):
     preferences = temp_preferences(tmp_path)
     write_env(tmp_path)
-    monkeypatch.setattr("job_assistant.email_ingestion.ROOT", tmp_path)
+    monkeypatch.setattr("job_assistant.mail.ROOT", tmp_path)
     messages = {"3": fixture("gmail_job_alert_hh_failed.eml")}
 
     def factory(host, port):
@@ -164,7 +195,7 @@ def test_email_sync_failed_hh_lookup_writes_candidate_status(monkeypatch, tmp_pa
 def test_email_sync_uses_body_peek_and_does_not_change_flags(monkeypatch, tmp_path):
     preferences = temp_preferences(tmp_path)
     write_env(tmp_path)
-    monkeypatch.setattr("job_assistant.email_ingestion.ROOT", tmp_path)
+    monkeypatch.setattr("job_assistant.mail.ROOT", tmp_path)
     FakeIMAP.instances = []
     messages = {"1": fixture("gmail_job_alert_multipart.eml")}
 
@@ -193,7 +224,7 @@ def test_email_sync_uses_body_peek_and_does_not_change_flags(monkeypatch, tmp_pa
 def test_dry_run_does_not_write_email_outputs(monkeypatch, tmp_path):
     preferences = temp_preferences(tmp_path)
     write_env(tmp_path)
-    monkeypatch.setattr("job_assistant.email_ingestion.ROOT", tmp_path)
+    monkeypatch.setattr("job_assistant.mail.ROOT", tmp_path)
     messages = {"1": fixture("gmail_job_alert_multipart.eml")}
 
     result = sync_email_alerts(
@@ -211,7 +242,7 @@ def test_dry_run_does_not_write_email_outputs(monkeypatch, tmp_path):
 def test_email_hh_candidates_flow_through_existing_pipeline(monkeypatch, tmp_path):
     preferences = temp_preferences(tmp_path)
     write_env(tmp_path)
-    monkeypatch.setattr("job_assistant.email_ingestion.ROOT", tmp_path)
+    monkeypatch.setattr("job_assistant.mail.ROOT", tmp_path)
     messages = {"1": fixture("gmail_job_alert_multipart.eml")}
 
     result = sync_email_alerts(

@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import pytest
-
 from job_assistant.config import load_preferences
 from job_assistant.filters import apply_filters
 from job_assistant.normalize import html_to_text, normalize_record, normalize_records
 from job_assistant.scoring import score_vacancy
 from job_assistant.utils import canonical_url
+
 from tests.fixtures.headhunter_records import REMOTE_BA
 from tests.fixtures.vacancy_records import BUSINESS_ANALYST, MALFORMED, RUSSIAN_ROLE
 
@@ -43,6 +43,24 @@ def test_headhunter_normalization_uses_direct_url_for_apply_link():
     assert vacancy.apply_url == "https://hh.ru/vacancy/123"
 
 
+@pytest.mark.parametrize("archived", [True, False, None])
+def test_headhunter_archived_flag_blocks_even_without_archive_date(archived):
+    preferences = load_preferences()
+    vacancy = normalize_record({"__source": "headhunter", **REMOTE_BA, "archived": archived}, "", preferences)
+    assert vacancy is not None
+    filtered = apply_filters([vacancy], preferences)[0]
+    assert ("HeadHunter vacancy is archived" in filtered.blocker_reasons) is (archived is True)
+    assert filtered.blocker is (archived is True)
+
+
+def test_confirmed_unavailable_headhunter_record_preserves_description_but_is_blocked():
+    preferences = load_preferences()
+    record = {"__source": "headhunter", **REMOTE_BA, "__hh_unavailable": True}
+    vacancy = normalize_record(record, "", preferences)
+    assert vacancy is not None and vacancy.description_text
+    assert "HeadHunter vacancy is no longer available" in apply_filters([vacancy], preferences)[0].blocker_reasons
+
+
 def test_normalize_detects_language_and_skips_malformed():
     preferences = load_preferences()
     records = [
@@ -57,11 +75,11 @@ def test_normalize_detects_language_and_skips_malformed():
 
 def test_normalize_warns_on_invalid_salary_without_crashing():
     preferences = load_preferences()
-    bad_salary = {**BUSINESS_ANALYST, "id": "bad-salary", "annualSalaryMin": "not-a-number"}
+    bad_salary = {**BUSINESS_ANALYST, "id": "bad-salary", "salary": {"from": "not-a-number"}}
     normalized = normalize_records([{"query": "Business Analyst", "record": bad_salary}], preferences)
     assert len(normalized) == 1
     assert normalized[0].salary_min is None
-    assert "invalid numeric value for annualSalaryMin" in normalized[0].warnings[0]
+    assert "invalid numeric value for salary.from" in normalized[0].warnings[0]
 
 
 def test_linkedin_unsupported_language_is_blocked_before_role_and_location_filters():

@@ -4,8 +4,6 @@ import json
 from datetime import UTC, datetime
 
 import pytest
-from pydantic import ValidationError
-
 from job_assistant.config import load_preferences
 from job_assistant.export import export_source_shortlist, sorted_shortlist
 from job_assistant.linkedin_queue import mark_linkedin_manual_expired
@@ -20,6 +18,8 @@ from job_assistant.recovered_state import (
     apply_recovered_state,
 )
 from job_assistant.utils import read_json, write_json
+from pydantic import ValidationError
+
 from tests.fixtures.headhunter_records import REMOTE_BA
 
 
@@ -96,6 +96,26 @@ def test_recovered_history_suppresses_every_export_but_preserves_candidate_store
     assert vacancies[0].blocker is False  # Previously delivered does not mean an invalid vacancy.
 
 
+@pytest.mark.parametrize("with_history", [False, True], ids=["missing", "present"])
+def test_rebuild_reads_one_recovered_snapshot(tmp_path, monkeypatch, with_history):
+    from job_assistant import recovered_state
+
+    preferences = preferences_at(tmp_path)
+    path = output_paths(preferences)["recovered_state"]
+    if with_history:
+        write_json(path, state().model_dump(mode="json"))
+    reads = []
+    read = recovered_state.read_json_strict
+
+    def counted(file):
+        reads.append(file)
+        return read(file)
+
+    monkeypatch.setattr(recovered_state, "read_json_strict", counted)
+    rebuild_from_authoritative_sources(preferences)
+    assert reads == [path]
+
+
 def test_missing_old_history_is_unknown_not_never_seen_and_does_not_add_candidates(tmp_path):
     preferences = preferences_at(tmp_path)
     paths = output_paths(preferences)
@@ -158,7 +178,6 @@ def test_invalid_recovered_state_remains_in_place_and_blocks_every_rebuild(tmp_p
     paths["raw"].write_text("[]", encoding="utf-8")
     paths["recovered_state"].write_text(invalid_state, encoding="utf-8")
     existing_outputs = {
-        paths["normalized"]: b"existing normalized\n",
         paths["combined_json"]: b"existing combined json\n",
         paths["combined_csv"]: b"existing combined csv\n",
         paths["combined_shortlist"]: b"existing shortlist\n",

@@ -1,8 +1,6 @@
 from datetime import UTC, datetime
 
 import pytest
-from typer.testing import CliRunner
-
 from job_assistant.cli import app
 from job_assistant.config import load_preferences
 from job_assistant.export import export_all
@@ -13,6 +11,8 @@ from job_assistant.publication import PublicationError
 from job_assistant.recovered_state import RecoveredExclusion, RecoveredHistoryEntry, RecoveredState
 from job_assistant.telegram_ingestion import TelegramFetchResult
 from job_assistant.utils import read_json_strict, write_json
+from typer.testing import CliRunner
+
 from tests.fixtures.headhunter_records import REMOTE_BA
 
 runner = CliRunner()

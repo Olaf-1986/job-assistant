@@ -1,7 +1,6 @@
 from datetime import UTC, datetime
 
 import pytest
-
 from job_assistant.config import load_preferences
 from job_assistant.export import sorted_shortlist
 from job_assistant.filters import GROSS_SALARY_WARNING, REMOTE_LOCATION_WARNING, apply_filters
@@ -10,6 +9,7 @@ from job_assistant.location import classify_remote_eligibility
 from job_assistant.models import NormalizedVacancy
 from job_assistant.normalize import normalize_record
 from job_assistant.telegram_parser import parse_telegram_message
+
 from tests.fixtures.headhunter_records import REMOTE_BA
 from tests.fixtures.telegram_messages import ORDINARY_VACANCY_TEXT, telegram_message
 
@@ -128,6 +128,8 @@ def test_non_geographic_only_phrases_do_not_restrict_remote_work(text):
         ("Remote, EMEA working hours", False),
         ("Remote, EU only", True),
         ("Remote; must be based in Germany", True),
+        ("Удалённо (с территории РФ, UTC +3)", True),
+        ("Удалённо (UTC +3); офис в Москве", False),
     ],
 )
 def test_geography_policy_is_shared_across_sources(source, location_text, blocked):
@@ -159,10 +161,59 @@ def test_location_requirement_precedence_and_timezone_distinction(text, location
     assert classify_remote_eligibility(text, "remote", location) == expected
 
 
-@pytest.mark.parametrize("source", ["manual", "rvc"])
-def test_location_uncertainty_does_not_relax_unknown_work_mode_or_rvc_review(source):
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Формат работы — удалённо (с территории РФ, UTC +3)", "explicit_restricted"),
+        ("Удаленная работа с территории России.", "explicit_restricted"),
+        ("Удалёнка — с территории РФ", "explicit_restricted"),
+        ("Удалённо: только с территории Российской Федерации", "explicit_restricted"),
+        ("Удалённо (UTC +3); офис работодателя в Москве", None),
+        ("Удалённо (с территории РФ или Грузии)", None),
+        ("Удалённо (с территории РФ, Грузии или Армении)", None),
+        ("Удалённо обслуживаем клиентов с территории РФ.", None),
+    ],
+)
+def test_russian_remote_territory_wording(text, expected):
+    assert classify_remote_eligibility(text, "remote", None) == expected
+
+
+@pytest.mark.parametrize(
+    ("location_text", "blocked"),
+    [("Удалённо (с территории РФ, UTC +3)", True), ("Удалённо (UTC +3)", False)],
+)
+def test_headhunter_remote_territory_requires_evidence_in_description(location_text, blocked):
+    preferences = load_preferences()
+    raw = {
+        **REMOTE_BA,
+        "__source": "headhunter",
+        "area": {"id": "1", "name": "Москва"},
+        "snippet": {
+            **REMOTE_BA["snippet"],
+            "responsibility": f"Requirements analysis and business processes. {location_text}",
+        },
+    }
+    vacancy = apply_filters([normalize_record(raw, "synthetic", preferences)], preferences)[0]
+    assert vacancy.work_mode == "remote"
+    assert vacancy.blocker is blocked
+    if blocked:
+        assert "international remote eligibility restricted" in vacancy.blocker_reasons
+        assert sorted_shortlist([vacancy], 10) == []
+    else:
+        assert REMOTE_LOCATION_WARNING in vacancy.warnings
+        assert sorted_shortlist([vacancy], 10) == [vacancy]
+
+
+def test_telegram_parser_recognizes_russian_remote_territory():
+    preferences = load_preferences()
+    text = ORDINARY_VACANCY_TEXT.replace("Remote worldwide", "Удалённо (с территории РФ, UTC +3)")
+    raw = parse_telegram_message(telegram_message(text), preferences).target_records[0]
+    assert raw["international_remote_eligibility"] == "explicit_restricted"
+
+
+def test_location_uncertainty_does_not_relax_unknown_work_mode():
     vacancy = _vacancy(requires_manual_location_review=True).model_copy(
-        update={"source": source, "work_mode": "remote" if source == "rvc" else "unknown"}
+        update={"source": "manual", "work_mode": "unknown"}
     )
     filtered = apply_filters([vacancy], load_preferences())[0]
     assert "manual location review required" in filtered.blocker_reasons
@@ -180,7 +231,7 @@ def test_headhunter_salary_basis_survives_normalization_and_net_threshold_policy
     }
     vacancy = apply_filters([normalize_record(raw, "synthetic", preferences)], preferences)[0]
     assert vacancy.salary_gross is gross
-    assert vacancy.blocker is (amount <= 200_000)
+    assert vacancy.blocker is (amount < 200_000 or (gross is True and amount * 0.87 < 200_000))
     assert GROSS_SALARY_WARNING not in vacancy.warnings
 
 
@@ -206,7 +257,7 @@ def test_structured_import_salary_preserves_period_and_basis(source, basis):
     vacancy = apply_filters([normalize_record(raw, "synthetic", preferences)], preferences)[0]
     assert vacancy.salary_period == "year"
     assert vacancy.salary_gross is (basis == "gross")
-    assert "maximum monthly salary is at or below 200000 RUB equivalent" in vacancy.blocker_reasons
+    assert ("maximum monthly salary is below 200000 RUB equivalent" in vacancy.blocker_reasons) is (basis == "gross")
 
 
 def test_old_normalized_records_without_salary_basis_remain_readable():

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import pytest
+from datetime import UTC, datetime, timedelta
 
+import pytest
 from job_assistant.config import load_preferences
 from job_assistant.filters import apply_filters, apply_hard_blockers, contains_phrase
 from job_assistant.language import (
@@ -12,6 +13,7 @@ from job_assistant.language import (
 )
 from job_assistant.location import detect_work_mode
 from job_assistant.normalize import normalize_record
+
 from tests.fixtures.headhunter_records import REMOTE_BA
 from tests.fixtures.vacancy_records import (
     BUSINESS_ANALYST,
@@ -43,6 +45,24 @@ def test_tbilisi_hybrid_and_georgian_work_auth_are_not_blocked():
     assert georgia.warnings
 
 
+@pytest.mark.parametrize("naive", [False, True])
+@pytest.mark.parametrize("days", [-1, 1])
+def test_explicit_deadline_blocks_only_expired_vacancies(naive, days):
+    expiry = datetime.now(UTC) + timedelta(days=days)
+    if naive:
+        expiry = expiry.replace(tzinfo=None)
+    vacancy = normalized(BUSINESS_ANALYST).model_copy(update={"expiry_date": expiry})
+    filtered = apply_hard_blockers(vacancy, load_preferences())
+    assert ("vacancy application deadline has passed" in filtered.blocker_reasons) is (days < 0)
+
+
+def test_old_publication_without_explicit_deadline_remains_eligible():
+    vacancy = normalized(BUSINESS_ANALYST).model_copy(
+        update={"publication_date": datetime(2020, 1, 1, tzinfo=UTC), "expiry_date": None}
+    )
+    assert not apply_hard_blockers(vacancy, load_preferences()).blocker
+
+
 @pytest.mark.parametrize(
     ("salary_max", "currency", "period"),
     [
@@ -55,14 +75,14 @@ def test_tbilisi_hybrid_and_georgian_work_auth_are_not_blocked():
         (2_400_000, "RUB", "year"),
     ],
 )
-def test_salary_max_at_or_below_200000_rub_equivalent_is_blocked(salary_max, currency, period):
+def test_salary_max_at_threshold_is_not_blocked(salary_max, currency, period):
     vacancy = normalized(BUSINESS_ANALYST).model_copy(
         update={"salary_max": salary_max, "salary_currency": currency, "salary_period": period}
     )
 
     filtered = apply_hard_blockers(vacancy, load_preferences())
 
-    assert "maximum monthly salary is at or below 200000 RUB equivalent" in filtered.blocker_reasons
+    assert "maximum monthly salary is below 200000 RUB equivalent" not in filtered.blocker_reasons
 
 
 @pytest.mark.parametrize(
@@ -110,7 +130,7 @@ def test_salary_min_below_150000_without_upper_bound_is_blocked(salary_min, curr
 
     filtered = apply_hard_blockers(vacancy, load_preferences())
 
-    assert "minimum monthly salary without upper bound is below 150000 RUB equivalent" in filtered.blocker_reasons
+    assert "minimum monthly salary is below 150000 RUB equivalent" in filtered.blocker_reasons
 
 
 @pytest.mark.parametrize(
@@ -137,7 +157,15 @@ def test_salary_min_at_threshold_or_not_comparable_without_upper_bound_is_not_bl
 
     filtered = apply_hard_blockers(vacancy, load_preferences())
 
-    assert not any("minimum monthly salary without upper bound" in reason for reason in filtered.blocker_reasons)
+    assert not any("minimum monthly salary" in reason for reason in filtered.blocker_reasons)
+
+
+def test_salary_min_below_150000_is_blocked_even_when_upper_bound_exists():
+    vacancy = normalized(BUSINESS_ANALYST).model_copy(
+        update={"salary_min": 149_999, "salary_max": 250_000, "salary_currency": "RUB", "salary_period": None}
+    )
+    filtered = apply_hard_blockers(vacancy, load_preferences())
+    assert "minimum monthly salary is below 150000 RUB equivalent" in filtered.blocker_reasons
 
 
 def test_headhunter_open_ended_salary_below_150000_is_blocked_after_normalization():
@@ -154,13 +182,13 @@ def test_headhunter_open_ended_salary_below_150000_is_blocked_after_normalizatio
 
     assert filtered.salary_min == 100_000
     assert filtered.salary_max is None
-    assert "minimum monthly salary without upper bound is below 150000 RUB equivalent" in filtered.blocker_reasons
+    assert "minimum monthly salary is below 150000 RUB equivalent" in filtered.blocker_reasons
 
 
 def test_generic_work_auth_compensation_sentence_is_not_blocked():
     raw = {
         **BUSINESS_ANALYST,
-        "jobDescription": (
+        "description": (
             "<p>Remote role. Applicants must be authorized to work in the location. "
             "The salary for this role is competitive.</p>"
         ),
@@ -197,7 +225,7 @@ def test_linkedin_content_language_detection_is_conservative_for_non_english_lat
 def test_explicit_german_requirement_blocks():
     preferences = load_preferences()
     vacancy = normalize_record(
-        {**BUSINESS_ANALYST, "jobDescription": "<p>Requirements analysis. Fließend Deutsch erforderlich.</p>"},
+        {**BUSINESS_ANALYST, "description": "<p>Requirements analysis. Fließend Deutsch erforderlich.</p>"},
         "Business Analyst",
         preferences,
     )
@@ -307,7 +335,7 @@ def test_language_mentions_without_a_demand_do_not_block():
 def test_skill_qualification_does_not_turn_customer_language_into_requirement(text):
     assert explicit_unsupported_language_requirements(text) == []
     vacancy = normalize_record(
-        {**BUSINESS_ANALYST, "jobDescription": f"<p>Requirements analysis. {text}.</p>"},
+        {**BUSINESS_ANALYST, "description": f"<p>Requirements analysis. {text}.</p>"},
         "Business Analyst",
         load_preferences(),
     )
@@ -321,8 +349,8 @@ def test_bare_atlassian_engineering_title_stays_blocked():
     vacancy = normalize_record(
         {
             **BUSINESS_ANALYST,
-            "jobTitle": "Atlassian Platform Engineer",
-            "jobDescription": "<p>Build internal platform with Jira integrations.</p>",
+            "name": "Atlassian Platform Engineer",
+            "description": "<p>Build internal platform with Jira integrations.</p>",
         },
         "Atlassian",
         preferences,
@@ -338,8 +366,8 @@ def test_adjacent_title_with_explicit_analyst_duties_requires_role_review():
     weak = normalize_record(
         {
             **BUSINESS_ANALYST,
-            "jobTitle": "Operations Specialist",
-            "jobDescription": "<p>Requirements gathering with stakeholders.</p>",
+            "name": "Operations Specialist",
+            "description": "<p>Requirements gathering with stakeholders.</p>",
         },
         "Business Analyst",
         preferences,
@@ -347,8 +375,8 @@ def test_adjacent_title_with_explicit_analyst_duties_requires_role_review():
     strong = normalize_record(
         {
             **BUSINESS_ANALYST,
-            "jobTitle": "Operations Specialist",
-            "jobDescription": "<p>Requirements gathering, BPMN and API integrations.</p>",
+            "name": "Operations Specialist",
+            "description": "<p>Requirements gathering, BPMN and API integrations.</p>",
         },
         "Business Analyst",
         preferences,
@@ -366,7 +394,7 @@ def test_role_relevance_three_state_regressions():
 
     def classify(title: str, description: str):
         vacancy = normalize_record(
-            {**BUSINESS_ANALYST, "jobTitle": title, "jobDescription": f"<p>{description}</p>"},
+            {**BUSINESS_ANALYST, "name": title, "description": f"<p>{description}</p>"},
             "Business Analyst",
             preferences,
         )

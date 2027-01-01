@@ -3,6 +3,7 @@ from __future__ import annotations
 from job_assistant.config import load_preferences
 from job_assistant.normalize import normalize_record
 from job_assistant.scoring import score_vacancy
+
 from tests.fixtures.vacancy_records import (
     BUSINESS_ANALYST,
     CRYPTO_ROLE,
@@ -34,7 +35,7 @@ def test_jira_user_scores_25():
 def test_jira_admin_requires_atlassian_platform_context():
     raw = {
         **BUSINESS_ANALYST,
-        "jobDescription": "<p>Define roles, workflows and automation for marketing operations.</p>",
+        "description": "<p>Define roles, workflows and automation for marketing operations.</p>",
     }
     vacancy = scored(raw)
     assert not any("+40 Jira" in line for line in vacancy.score_breakdown)
@@ -53,7 +54,7 @@ def test_negative_adjustments():
 
 
 def test_product_manager_is_scored_below_business_analyst():
-    product_manager = scored({**BUSINESS_ANALYST, "jobTitle": "Product Manager"})
+    product_manager = scored({**BUSINESS_ANALYST, "name": "Product Manager"})
 
     assert product_manager.score == scored(BUSINESS_ANALYST).score - 20
     assert any("-20 title adjustment: product manager" in line for line in product_manager.score_breakdown)

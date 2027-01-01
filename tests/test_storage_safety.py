@@ -8,12 +8,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from typer.testing import CliRunner
-
 from job_assistant.capture import ManualCapturePayload, process_manual_capture
 from job_assistant.cli import app
 from job_assistant.config import load_preferences
+from job_assistant.connectors.headhunter import HeadHunterConnector
 from job_assistant.export import export_all
+from job_assistant.export import read_raw_store as export_read_raw_store
 from job_assistant.linkedin_queue import manual_import_has_linkedin_job, mark_linkedin_manual_expired
 from job_assistant.models import BatchStats
 from job_assistant.paths import output_paths
@@ -23,13 +23,17 @@ from job_assistant.persistence import (
     read_linkedin_manual_raw,
     rebuild_from_authoritative_sources,
 )
+from job_assistant.persistence import (
+    read_raw_store as persistence_read_raw_store,
+)
 from job_assistant.publication import JOURNAL, PublicationError, publish_files, recover_publication
 from job_assistant.raw_store import StoreError
-from job_assistant.rvc_store import RvcError
 from job_assistant.sources import load_statuses
 from job_assistant.telegram_ingestion import fetch_telegram
 from job_assistant.telegram_parser import parse_telegram_message
 from job_assistant.utils import read_json_strict, write_json
+from typer.testing import CliRunner
+
 from tests.fixtures.headhunter_records import REMOTE_BA
 from tests.fixtures.telegram_messages import ORDINARY_VACANCY
 
@@ -106,15 +110,44 @@ def test_hh_outcomes_preserve_other_sources_and_agree(monkeypatch, preferences, 
 
 
 @pytest.mark.parametrize("complete", [True, False])
+def test_hh_empty_response_and_partial_failure_use_connector_result(monkeypatch, preferences, complete):
+    paths = seed_sources(preferences)
+    previous_raw = paths["raw"].read_bytes()
+    previous_manual = paths["manual_imports"].read_bytes()
+    previous_telegram = paths["telegram_raw"].read_bytes()
+    connector_raw = [] if complete else hh_raw("partial")
+    connector_stats = BatchStats(complete=complete, errors=[] if complete else ["fixture HH failure"])
+    monkeypatch.setattr("job_assistant.cli.load_preferences", lambda: preferences)
+    monkeypatch.setattr(HeadHunterConnector, "fetch", lambda self: (connector_raw, connector_stats))
+
+    result = runner.invoke(app, ["fetch", "--force"])
+
+    assert result.exit_code == 0, result.output
+    if complete:
+        assert read_json_strict(paths["raw"]) == []
+        assert load_statuses(preferences)["headhunter"].status == "success"
+    else:
+        assert paths["raw"].read_bytes() == previous_raw
+        assert load_statuses(preferences)["headhunter"].status == "incomplete"
+    assert paths["manual_imports"].read_bytes() == previous_manual
+    assert paths["telegram_raw"].read_bytes() == previous_telegram
+
+
+@pytest.mark.parametrize("complete", [True, False])
 def test_email_additions_use_new_empty_or_preserved_hh_snapshot(monkeypatch, preferences, complete):
     paths = seed_sources(preferences)
     preferences.sources.email.enabled = True
     monkeypatch.setattr("job_assistant.cli.load_preferences", lambda: preferences)
     monkeypatch.setattr("job_assistant.cli._fetch_source", lambda *a, **kw: ([], BatchStats(complete=complete), None))
-    monkeypatch.setattr(
-        "job_assistant.cli.sync_email_alerts",
-        lambda *a, **kw: SimpleNamespace(headhunter_raw=hh_raw("email"), candidates=[], stats=BatchStats()),
-    )
+
+    def sync(preferences, **kwargs):
+        from job_assistant.email_ingestion import _write_email_outputs
+
+        assert kwargs["headhunter_snapshot"] == ([] if complete else None)
+        _write_email_outputs(preferences, [], {}, hh_raw("email"), kwargs["headhunter_snapshot"])
+        return SimpleNamespace(headhunter_raw=hh_raw("email"), candidates=[], stats=BatchStats())
+
+    monkeypatch.setattr("job_assistant.cli.sync_email_alerts", sync)
 
     result = runner.invoke(app, ["fetch-all"])
 
@@ -124,7 +157,7 @@ def test_email_additions_use_new_empty_or_preserved_hh_snapshot(monkeypatch, pre
     )
 
 
-@pytest.mark.parametrize("key", ["raw", "manual_imports", "telegram_raw", "rvc_raw"])
+@pytest.mark.parametrize("key", ["raw", "manual_imports", "telegram_raw"])
 @pytest.mark.parametrize(
     "contents", [b'{"private-content":', b"\xff", b"null", b"{}", b"[null]", b'[{"record": []}]', b"[{}]"]
 )
@@ -137,12 +170,52 @@ def test_corrupt_authoritative_store_blocks_rebuild_without_changing_any_file(
     before = {path: path.read_bytes() for path in paths["dir"].iterdir() if path.is_file()}
 
     for _ in range(2):
-        with pytest.raises(RvcError if key == "rvc_raw" else StoreError) as error:
+        with pytest.raises(StoreError) as error:
             rebuild_from_authoritative_sources(preferences, headhunter_raw=replacement)
         assert "private-content" not in str(error.value)
         assert "private-content" not in caplog.text
         assert {path: path.read_bytes() for path in paths["dir"].iterdir() if path.is_file()} == before
         assert not list(paths["dir"].glob("*.corrupt-*"))
+
+
+def test_rebuild_reads_each_authoritative_store_once_and_preserves_queue_and_history(monkeypatch, preferences):
+    paths = seed_sources(preferences)
+    write_json(
+        paths["email_candidates"],
+        [
+            {
+                "source": "linkedin",
+                "external_id": "12",
+                "status": "pending",
+                "canonical_url": "https://www.linkedin.com/jobs/view/12",
+            }
+        ],
+    )
+    tracked_keys = (
+        "raw",
+        "manual_imports",
+        "telegram_raw",
+        "shortlist_history",
+        "email_candidates",
+    )
+    before = {key: paths[key].read_bytes() for key in tracked_keys}
+    read_counts: list[str] = []
+
+    def persistence_reader(path, source):
+        read_counts.append(source)
+        return persistence_read_raw_store(path, source)
+
+    def export_reader(path, source):
+        read_counts.append(source)
+        return export_read_raw_store(path, source)
+
+    monkeypatch.setattr("job_assistant.persistence.read_raw_store", persistence_reader)
+    monkeypatch.setattr("job_assistant.export.read_raw_store", export_reader)
+
+    rebuild_from_authoritative_sources(preferences)
+
+    assert sorted(read_counts) == ["headhunter", "manual", "telegram"]
+    assert {key: paths[key].read_bytes() for key in tracked_keys} == before
 
 
 @pytest.mark.parametrize(
@@ -200,6 +273,42 @@ def test_legacy_linkedin_wrapper_source_with_untagged_record_is_supported(prefer
     assert rebuild_from_authoritative_sources(preferences)["normalized_records"] == 1
 
 
+def test_import_manual_rejects_other_before_reading_or_writing(monkeypatch, preferences, tmp_path):
+    paths = output_paths(preferences)
+    legacy_other = {
+        "query": "manual_capture",
+        "record": {
+            "__source": "manual_capture",
+            "source_label": "other",
+            "page_url": "https://legacy.test/jobs/old",
+            "visible_text": "Preserved legacy record",
+        },
+    }
+    write_json(paths["manual_imports"], [legacy_other])
+    before = paths["manual_imports"].read_bytes()
+    import_file = tmp_path / "manual.txt"
+    import_file.write_text("Synthetic vacancy", encoding="utf-8")
+    monkeypatch.setattr("job_assistant.cli.load_preferences", lambda: preferences)
+
+    result = runner.invoke(
+        app,
+        [
+            "import-manual",
+            "--source",
+            "other",
+            "--url",
+            "https://legacy.test/jobs/new",
+            "--file",
+            str(import_file),
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert "Manual source must be linkedin" in result.output
+    assert paths["manual_imports"].read_bytes() == before
+    assert not paths["combined_json"].exists()
+
+
 @pytest.mark.parametrize("operation", ["capture", "import", "expire", "duplicate", "telegram"])
 def test_ingestion_paths_do_not_repair_or_replace_corrupt_raw_store(monkeypatch, preferences, operation, tmp_path):
     paths = seed_sources(preferences)
@@ -248,18 +357,16 @@ def test_ingestion_paths_do_not_repair_or_replace_corrupt_raw_store(monkeypatch,
 
 OUTPUT_KEYS = (
     "raw",
-    "normalized",
     "combined_json",
-    "csv",
     "combined_csv",
     "combined_shortlist",
     "shortlist_history",
     "blocked",
     "role_review",
+    "geography_review",
     "headhunter_shortlist",
     "linkedin_shortlist",
     "telegram_shortlist",
-    "rvc_shortlist",
     "summary",
 )
 
@@ -358,7 +465,7 @@ publish_files(root, {
     root / "raw.json": b"new raw", root / "report.md": b"new markdown", root / "summary.json": b"new summary"
 })
 """
-    env = {"PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"), "PYTHON_DOTENV_DISABLED": "1"}
+    env = {"PYTHONPATH": str(Path(__file__).resolve().parents[1]), "PYTHON_DOTENV_DISABLED": "1"}
     if "SystemRoot" in os.environ:
         env["SystemRoot"] = os.environ["SystemRoot"]
     result = subprocess.run([sys.executable, "-c", script, str(tmp_path), crash_at], cwd=tmp_path, env=env, timeout=15)

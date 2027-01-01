@@ -10,9 +10,6 @@ from pathlib import Path
 import fastapi.routing
 import httpx
 import pytest
-from typer.testing import CliRunner
-
-from job_assistant.ats import discover_greenhouse_board_token, discover_lever_site
 from job_assistant.capture import create_app
 from job_assistant.cli import (
     QuickSource,
@@ -29,7 +26,7 @@ from job_assistant.cli import (
     telegram_fetch,
 )
 from job_assistant.config import load_preferences
-from job_assistant.linkedin_queue import open_next_pending
+from job_assistant.linkedin_queue import linkedin_pipeline_outcome, open_next_pending
 from job_assistant.models import BatchStats, NormalizedVacancy
 from job_assistant.normalize import normalize_records
 from job_assistant.paths import output_paths
@@ -38,6 +35,8 @@ from job_assistant.shortlist_history import HISTORY_MARKER
 from job_assistant.sources import load_statuses
 from job_assistant.telegram_parser import parse_telegram_message
 from job_assistant.utils import read_json, write_json
+from typer.testing import CliRunner
+
 from tests.fixtures.headhunter_records import HEADHUNTER_RESPONSE
 from tests.fixtures.telegram_messages import ORDINARY_VACANCY
 
@@ -46,10 +45,28 @@ runner = CliRunner()
 
 @pytest.mark.parametrize(
     ("window", "days"),
-    [("1d", 1), ("2d", 2), ("3d", 3), ("1w", 7), ("2w", 14), ("3w", 21), ("1m", 30)],
+    [("1d", 1), ("2d", 2), ("3d", 3), ("1w", 7), ("10d", 10), ("2w", 14), ("3w", 21), ("1m", 30)],
 )
 def test_quick_fetch_window_aliases(window, days):
     assert QuickWindow(window).days == days
+
+
+@pytest.mark.parametrize("source, stage", [("tg", telegram_fetch), ("li", linkedin_fetch)])
+def test_quick_fetch_ten_days_scopes_collection_and_publication(source, stage):
+    calls = []
+
+    class RecordingContext:
+        meta = {}
+
+        def invoke(self, callback, **kwargs):
+            calls.append((callback, kwargs))
+
+    quick_fetch(RecordingContext(), QuickWindow("10d"), QuickSource(source), 5, False)
+    assert [callback for callback, _ in calls] == [stage, shortlist]
+    assert calls[0][1]["since_days"] == calls[1][1]["since_days"] == 10
+    assert calls[0][1]["limit"] is None
+    assert calls[0][1]["shortlist_size"] == calls[1][1]["size"] == 5
+    assert calls[1][1]["source"] == QuickSource(source).name
 
 
 def test_qf_entrypoint_exposes_quick_fetch_as_root_command(monkeypatch):
@@ -457,7 +474,9 @@ def test_fetch_all_last_window_applies_to_headhunter_and_email(monkeypatch, tmp_
         headhunter_raw = []
         stats = BatchStats()
 
-    def fake_email_sync(preferences, since_days):
+    def fake_email_sync(preferences, since_days, *, include_applications=False, headhunter_snapshot, hh_access_blocked):
+        assert include_applications is True
+        assert headhunter_snapshot == [] and hh_access_blocked is False
         email_windows.append(since_days)
         return EmailResult()
 
@@ -751,8 +770,8 @@ def test_linkedin_queue_capture_invokes_pipeline(monkeypatch, tmp_path):
     )
     calls = []
     monkeypatch.setattr(
-        "job_assistant.capture.rebuild_from_authoritative_sources",
-        lambda prefs, stats: calls.append((prefs, stats)) or {},
+        "job_assistant.capture.rebuild_with_authoritative_vacancies",
+        lambda prefs, stats: calls.append((prefs, stats)) or ({}, []),
     )
     payload = {
         "page_url": "https://www.linkedin.com/jobs/view/444",
@@ -776,7 +795,16 @@ def test_linkedin_queue_capture_invokes_pipeline(monkeypatch, tmp_path):
 
 
 def test_linkedin_capture_processed_blocked_outcome_and_opens_next(monkeypatch, tmp_path):
+    from job_assistant.export import export_all
+
     preferences = temp_preferences(tmp_path)
+    prior = normalize_records(
+        [{"query": "Business Analyst", "record": {"__source": "headhunter", **HEADHUNTER_RESPONSE["items"][0]}}],
+        preferences,
+    )
+    export_all([], prior, preferences, BatchStats(), ["Business Analyst"])
+    history_path = output_paths(preferences)["shortlist_history"]
+    history_before = history_path.read_bytes()
     monkeypatch.setattr("job_assistant.capture.load_preferences", lambda: preferences)
     token_path = tmp_path / "token"
     token_path.write_text("secret", encoding="utf-8")
@@ -835,6 +863,41 @@ def test_linkedin_capture_processed_blocked_outcome_and_opens_next(monkeypatch, 
     assert candidates[0]["pipeline_outcome"] == "blocked"
     assert candidates[0]["blocker_reasons"]
     assert candidates[1]["status"] == "opened"
+    combined = read_json(output_paths(preferences)["combined_json"])
+    card = next(
+        item
+        for item in combined
+        if item.get("source") == "linkedin"
+        and any("/jobs/view/555" in str(url) for url in [item.get("source_url"), *item.get("source_urls", [])])
+    )
+    assert candidates[0]["score"] == card["score"]
+    assert candidates[0]["blocker_reasons"] == card["blocker_reasons"]
+    assert history_path.read_bytes() == history_before
+
+
+def test_linkedin_pipeline_outcome_uses_computed_vacancy_without_reading_combined_json(monkeypatch):
+    vacancy = NormalizedVacancy(
+        source="linkedin",
+        sources=["linkedin"],
+        source_id="555",
+        source_url="https://www.linkedin.com/jobs/view/555",
+        source_urls=["https://www.linkedin.com/jobs/view/555"],
+        title="Software Developer",
+        normalized_title="software developer",
+        fetched_at=datetime.now(UTC),
+        blocker=True,
+        blocker_reasons=["clearly irrelevant profession before description evaluation"],
+        score=0,
+    )
+    monkeypatch.setattr(
+        "job_assistant.linkedin_queue.read_json_strict", lambda *args: pytest.fail("unexpected file read")
+    )
+
+    assert linkedin_pipeline_outcome([vacancy], "555") == {
+        "pipeline_outcome": "blocked",
+        "score": 0,
+        "blocker_reasons": ["clearly irrelevant profession before description evaluation"],
+    }
 
 
 def test_linkedin_capture_preserves_processed_result_when_next_open_fails(monkeypatch, tmp_path):
@@ -924,7 +987,8 @@ def test_linkedin_queue_command_rejects_malformed_entries(monkeypatch, tmp_path)
     assert read_json(candidates_path) == original
 
 
-def test_linkedin_queue_next_open_opens_first_pending_and_marks_opened(monkeypatch, tmp_path):
+@pytest.mark.parametrize("initial_status", ["pending", "manual_capture_required"])
+def test_linkedin_queue_next_open_opens_first_pending_and_marks_opened(monkeypatch, tmp_path, initial_status):
     preferences = temp_preferences(tmp_path)
     monkeypatch.setattr("job_assistant.cli.load_preferences", lambda: preferences)
     opened = []
@@ -944,7 +1008,7 @@ def test_linkedin_queue_next_open_opens_first_pending_and_marks_opened(monkeypat
                 "canonical_url": "https://www.linkedin.com/jobs/view/111",
                 "received_at": None,
                 "message_id": "m1",
-                "status": "pending",
+                "status": initial_status,
             },
             {
                 "source": "linkedin",
@@ -1033,32 +1097,6 @@ def test_linkedin_queue_open_no_pending(tmp_path):
     assert result == {"opened": False, "queue_id": None, "url": None, "error": None}
 
 
-def test_legacy_manual_capture_required_is_pending_compatible(tmp_path):
-    preferences = temp_preferences(tmp_path)
-    candidates_path = preferences.outputs.output_dir() / preferences.outputs.email_candidates_file
-    write_json(
-        candidates_path,
-        [
-            {
-                "source": "linkedin",
-                "external_id": "111",
-                "title": "Legacy",
-                "company": None,
-                "location": None,
-                "canonical_url": "https://www.linkedin.com/jobs/view/111",
-                "received_at": None,
-                "message_id": "m1",
-                "status": "manual_capture_required",
-            }
-        ],
-    )
-
-    result = open_next_pending(preferences, opener=lambda url: (True, None))
-
-    assert result["opened"] is True
-    assert read_json(candidates_path)[0]["status"] == "opened"
-
-
 def test_manual_capture_normalization_uses_explicit_title_company(tmp_path):
     preferences = temp_preferences(tmp_path)
     vacancies = normalize_records(
@@ -1084,18 +1122,6 @@ def test_manual_capture_normalization_uses_explicit_title_company(tmp_path):
     assert vacancies[0].title == "System Analyst"
     assert vacancies[0].company == "Acme"
     assert vacancies[0].imported_manually is True
-
-
-def test_greenhouse_and_lever_identifier_discovery():
-    assert discover_greenhouse_board_token("https://boards.greenhouse.io/acme/jobs/123") == "acme"
-    assert discover_lever_site("https://jobs.lever.co/acme/123") == ("acme", "global")
-    assert discover_lever_site("https://jobs.lever.co/acme/eu/123") == ("acme", "eu")
-
-
-def test_no_global_greenhouse_or_lever_searches(tmp_path):
-    statuses = load_statuses(temp_preferences(tmp_path))
-    assert statuses["greenhouse"].enabled is False
-    assert statuses["lever"].enabled is False
 
 
 def test_rebuild_uses_only_headhunter_raw_and_linkedin_captures(tmp_path):

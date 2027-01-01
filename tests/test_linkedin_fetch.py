@@ -2,12 +2,11 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
-from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
-
 from job_assistant.config import load_preferences
-from job_assistant.linkedin_browser import _route_linkedin_resource
+from job_assistant.linkedin_browser import _playwright_page_fetcher, _route_linkedin_resource
 from job_assistant.linkedin_fetch import (
     LinkedInFetchError,
     LinkedInPageContent,
@@ -25,8 +24,44 @@ from job_assistant.linkedin_fetch import (
 from job_assistant.linkedin_rate_limit import read_linkedin_rate_limit_state, record_linkedin_rate_limit
 from job_assistant.paths import output_paths
 from job_assistant.utils import read_json, write_json
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 FIXTURES = Path("tests/fixtures")
+
+
+@pytest.mark.parametrize("failure", ["launch", "route", "new_page", "close", None])
+def test_playwright_cleanup_after_setup_or_close(monkeypatch, tmp_path, failure):
+    manager = MagicMock()
+    launch = manager.__enter__.return_value.chromium.launch_persistent_context
+    context = launch.return_value
+    context.pages = []
+    closed = []
+    manager.__exit__.side_effect = lambda *_: closed.append("playwright")
+
+    def close_context():
+        closed.append("context")
+        if failure == "close":
+            raise RuntimeError("close")
+
+    context.close.side_effect = close_context
+    if failure in ("launch", "route", "new_page"):
+        operation = {"launch": launch, "route": context.route, "new_page": context.new_page}[failure]
+        operation.side_effect = RuntimeError(failure)
+    monkeypatch.setattr("playwright.sync_api.sync_playwright", lambda: manager)
+    monkeypatch.setattr("job_assistant.linkedin_browser.PROFILE_DIR", tmp_path)
+
+    if failure in ("launch", "route", "new_page"):
+        with pytest.raises(RuntimeError, match=failure):
+            _playwright_page_fetcher()
+    else:
+        fetcher = _playwright_page_fetcher()
+        assert closed == []
+        if failure == "close":
+            with pytest.raises(RuntimeError, match="close"):
+                fetcher.close()
+        else:
+            fetcher.close()
+    assert closed == (["playwright"] if failure == "launch" else ["context", "playwright"])
 
 
 def temp_preferences(tmp_path: Path):
@@ -153,6 +188,21 @@ def test_no_longer_accepting_marker_in_recommendations_does_not_expire_current_v
 
     assert vacancy.job_id == "228"
     assert "no longer accepting" not in vacancy.description
+
+
+def test_no_longer_accepting_header_expires_vacancy_with_substantive_description():
+    source = rendered_job_html().replace(
+        "<main>",
+        "<main><div>No longer accepting applications</div>",
+    )
+
+    with pytest.raises(LinkedInFetchError, match="^expired$"):
+        extract_linkedin_vacancy(
+            source,
+            "https://www.linkedin.com/jobs/view/229",
+            document_title="Business Analyst | Example Co | LinkedIn",
+            candidate_title="Business Analyst",
+        )
 
 
 def test_repeated_candidate_title_does_not_require_unique_text_match():
@@ -454,7 +504,7 @@ def test_unlimited_fetch_processes_all_pending_items_inside_requested_window(tmp
     queue = [
         linkedin_item("161", received_at=(now - timedelta(days=1)).isoformat()),
         linkedin_item("162", received_at=(now - timedelta(days=4)).isoformat()),
-        linkedin_item("163", received_at=None),
+        linkedin_item("163", status="manual_capture_required", received_at=None),
         linkedin_item("164", title="Software Engineer", received_at=(now - timedelta(days=1)).isoformat()),
     ]
     write_queue(preferences, queue)
@@ -473,10 +523,10 @@ def test_unlimited_fetch_processes_all_pending_items_inside_requested_window(tmp
         page_fetcher=fetcher,
     )
 
-    assert visited == ["https://www.linkedin.com/jobs/view/161", "https://www.linkedin.com/jobs/view/163"]
-    assert stats["opened"] == 2
+    assert visited == ["https://www.linkedin.com/jobs/view/161"]
+    assert stats["opened"] == 1
     assert stats["title_prefilter_rejected"] == 1
-    assert stats["pending_outside_window"] == 1
+    assert stats["pending_outside_window"] == 2
 
 
 def test_location_prefilter_rejects_explicit_non_tbilisi_onsite_before_navigation(tmp_path):
@@ -658,6 +708,130 @@ def test_recheck_marks_saved_expired_vacancy_and_removes_it_from_shortlist(tmp_p
     assert "https://www.linkedin.com/jobs/view/156" not in paths["combined_shortlist"].read_text(encoding="utf-8")
     queue_record = read_json(paths["email_candidates"])[0]
     assert queue_record["pipeline_outcome"] == "expired"
+
+
+def test_confirmed_closure_is_published_even_if_next_page_requires_login(tmp_path):
+    preferences = temp_preferences(tmp_path)
+    write_queue(preferences, [linkedin_item("180"), linkedin_item("181")])
+    fetch_pending_linkedin(
+        preferences,
+        limit=2,
+        pause_seconds=0,
+        page_fetcher=lambda url: (
+            rendered_job_html().replace("<main>", f"<main><p>Unique company {url.rsplit('/', 1)[-1]}</p>"),
+            f"Business Analyst | Company {url.rsplit('/', 1)[-1]} | LinkedIn",
+        ),
+    )
+    paths = output_paths(preferences)
+    visited = []
+
+    def closed_then_login(url):
+        visited.append(url)
+        if len(visited) == 1:
+            raise LinkedInFetchError("expired")
+        raise LinkedInStopRun("login_required")
+
+    with pytest.raises(LinkedInStopRun, match="login_required"):
+        fetch_pending_linkedin(
+            preferences, include_seen=True, recheck_shortlist_size=2, pause_seconds=0, page_fetcher=closed_then_login
+        )
+    assert len(visited) == 2
+    assert visited[0] not in paths["combined_shortlist"].read_text()
+    assert visited[1] in paths["combined_shortlist"].read_text()
+
+
+def test_duplicate_capture_persists_new_closure_and_keeps_original_description(tmp_path):
+    from job_assistant.capture import ManualCapturePayload, process_manual_capture
+
+    preferences = temp_preferences(tmp_path)
+    write_queue(preferences, [linkedin_item("183")])
+    fetch_pending_linkedin(
+        preferences,
+        pause_seconds=0,
+        page_fetcher=lambda url: (rendered_job_html(), "Business Analyst | Co | LinkedIn"),
+    )
+    paths = output_paths(preferences)
+    original = read_json(paths["manual_imports"])[0]["record"]["visible_text"]
+    url = "https://www.linkedin.com/jobs/view/183"
+    payload = ManualCapturePayload(
+        page_url=url,
+        document_title="Business Analyst | Co | LinkedIn",
+        visible_text="Business Analyst\nNo longer accepting applications",
+        hostname="www.linkedin.com",
+        captured_at=datetime.now(UTC).isoformat(),
+        source_label="linkedin",
+    )
+    for _ in range(2):
+        result = process_manual_capture(preferences, payload)
+        assert result["status"] == "duplicate"
+        assert url not in paths["combined_shortlist"].read_text()
+    saved = read_json(paths["manual_imports"])
+    assert len(saved) == 1
+    assert saved[0]["record"]["visible_text"] == original
+    assert saved[0]["record"]["linkedin_status"] == "expired"
+
+
+@pytest.mark.parametrize("marker", ["Прием заявок прекращен", "Приём откликов завершён", "Вакансия больше недоступна"])
+def test_russian_linkedin_closure_marker(marker):
+    source = rendered_job_html().replace("<main>", f"<main><p>{marker}</p>")
+    with pytest.raises(LinkedInFetchError, match="^expired$"):
+        extract_linkedin_vacancy(source, "https://www.linkedin.com/jobs/view/182", "Business Analyst | Co | LinkedIn")
+
+
+@pytest.mark.parametrize("recheck_since_days", [None, 7])
+def test_saved_shortlist_recheck_window_is_independent_of_pending_queue_window(tmp_path, recheck_since_days):
+    preferences = temp_preferences(tmp_path)
+    old_received_at = (datetime.now(UTC) - timedelta(days=21)).isoformat()
+    write_queue(preferences, [linkedin_item("170", received_at=old_received_at)])
+    fetch_pending_linkedin(
+        preferences,
+        limit=1,
+        pause_seconds=0,
+        page_fetcher=lambda url: (rendered_job_html(), "Business Analyst | Example Co | LinkedIn"),
+    )
+    paths = output_paths(preferences)
+    queue = read_json(paths["email_candidates"])
+    queue.append(linkedin_item("171", received_at=old_received_at))
+    write_queue(preferences, queue)
+    old_url = "https://www.linkedin.com/jobs/view/170"
+    assert old_url in paths["combined_shortlist"].read_text(encoding="utf-8")
+    visited: list[str] = []
+
+    def expired_fetcher(url):
+        visited.append(url)
+        return (
+            rendered_job_html().replace("<main>", "<main><div>No longer accepting applications</div>"),
+            "Business Analyst | Example Co | LinkedIn",
+        )
+
+    stats = fetch_pending_linkedin(
+        preferences,
+        limit=None,
+        pending_since_days=7,
+        include_seen=True,
+        recheck_shortlist_size=1,
+        recheck_since_days=recheck_since_days,
+        pause_seconds=0,
+        page_fetcher=expired_fetcher,
+    )
+
+    # A short collection window must not shrink an explicitly all-saved recheck.
+    recheck_all_saved = recheck_since_days is None
+    assert visited == ([old_url] if recheck_all_saved else [])
+    assert stats["opened"] == 0
+    assert stats["pending_outside_window"] == 1
+    assert stats["rechecked"] == int(recheck_all_saved)
+    assert stats["recheck_expired"] == int(recheck_all_saved)
+    assert stats["recheck_failed"] == 0
+    persisted_queue = read_json(paths["email_candidates"])
+    assert persisted_queue[1]["status"] == "pending"
+    saved = read_json(paths["manual_imports"])[0]["record"]
+    if recheck_all_saved:
+        assert saved["linkedin_status"] == "expired"
+        assert persisted_queue[0]["pipeline_outcome"] == "expired"
+        assert old_url not in paths["combined_shortlist"].read_text(encoding="utf-8")
+    else:
+        assert "linkedin_status" not in saved
 
 
 def test_recheck_dry_run_does_not_persist_expired_status(tmp_path):
@@ -887,3 +1061,143 @@ def test_checkpoint_persists_first_vacancy_before_stop(tmp_path):
     queue = read_json(preferences.outputs.output_dir() / preferences.outputs.email_candidates_file)
     assert queue[0]["status"] == "processed"
     assert queue[1]["status"] == "pending"
+
+
+@pytest.mark.parametrize("failure", ["raw", "rebuild", "queue"])
+def test_capture_acknowledges_only_after_raw_and_rebuild_and_recapture_repairs(tmp_path, monkeypatch, failure):
+    from job_assistant import capture, linkedin_queue
+
+    preferences = temp_preferences(tmp_path)
+    paths = output_paths(preferences)
+    queue = [linkedin_item("901", status="opened"), linkedin_item("902")]
+    write_queue(preferences, queue)
+    payload = capture.ManualCapturePayload(
+        page_url=queue[0]["canonical_url"],
+        document_title="Business Analyst | Example Co | LinkedIn",
+        vacancy_title="Business Analyst",
+        company="Example Co",
+        visible_text="Business analysis, BPMN, requirements analysis and OpenAPI documentation. " * 4,
+        hostname="www.linkedin.com",
+        captured_at="2026-01-01T00:00:00Z",
+        source_label="linkedin",
+    )
+    started_with = paths["email_candidates"].read_bytes()
+    target, name = {
+        "raw": (capture, "write_json"),
+        "rebuild": (capture, "rebuild_with_authoritative_vacancies"),
+        "queue": (linkedin_queue, "write_queue"),
+    }[failure]
+
+    def interrupt(*args, **kwargs):
+        raise OSError("synthetic interruption")
+
+    monkeypatch.setattr(capture, "open_next_pending", lambda *_: pytest.fail("unexpected next job"))
+    with monkeypatch.context() as stopped:
+        stopped.setattr(target, name, interrupt)
+        with pytest.raises(OSError, match="synthetic interruption"):
+            capture.process_manual_capture(preferences, payload, auto_open_next=True)
+    assert paths["email_candidates"].read_bytes() == started_with
+    assert paths["manual_imports"].exists() == (failure != "raw")
+
+    result = capture.process_manual_capture(preferences, payload)
+    assert result["status"] == ("saved" if failure == "raw" else "duplicate")
+    assert result["queue"]["matched"] and result["processed"]["matched"]
+    processed, next_job = read_json(paths["email_candidates"])
+    assert processed["status"] == "processed"
+    assert processed["captured_at"] == payload.captured_at
+    assert next_job == queue[1]
+    assert len(read_json(paths["manual_imports"])) == 1
+
+    raw_before = paths["manual_imports"].read_bytes()
+    queue_before = paths["email_candidates"].read_bytes()
+    repeated = payload.model_copy(update={"captured_at": "2026-01-02T00:00:00Z"})
+    result = capture.process_manual_capture(preferences, repeated, auto_open_next=True)
+    assert result["status"] == "duplicate" and not result["next_opened"]
+    assert paths["manual_imports"].read_bytes() == raw_before
+    assert paths["email_candidates"].read_bytes() == queue_before
+
+
+@pytest.mark.parametrize("returned", ["open", "closed_content", "closed_browser"])
+def test_fetch_does_not_import_or_expire_a_different_job(tmp_path, returned):
+    from job_assistant.linkedin_types import LinkedInPageExpired
+
+    preferences = temp_preferences(tmp_path)
+    first, other = linkedin_item("911"), linkedin_item("912")
+    write_queue(preferences, [first, other])
+    paths = output_paths(preferences)
+    observed = other["canonical_url"]
+
+    def redirected(url):
+        assert url == first["canonical_url"]
+        if returned == "closed_browser":
+            raise LinkedInPageExpired(observed)
+        text = "Business Analyst\n" + "Requirements analysis and process modelling. " * 10
+        if returned == "closed_content":
+            text = "No longer accepting applications\n" + text
+        return LinkedInPageContent(observed, text, text, "Business Analyst | Co | LinkedIn")
+
+    stats = fetch_pending_linkedin(preferences, limit=1, pause_seconds=0, page_fetcher=redirected)
+    assert stats["imported"] == stats["expired"] == 0
+    assert stats["extraction_failed"] == 1
+    assert "requested LinkedIn job" in stats["errors"][0]
+    assert not paths["manual_imports"].exists()
+    failed, unchanged = read_json(paths["email_candidates"])
+    assert failed["pipeline_outcome"] == "extraction_failed"
+    assert unchanged == other
+
+
+@pytest.mark.parametrize("returned", ["open", "closed_browser"])
+def test_recheck_cannot_credit_a_different_job_or_close_the_saved_job(tmp_path, returned):
+    from job_assistant.linkedin_types import LinkedInPageExpired
+
+    preferences = temp_preferences(tmp_path)
+    queued = linkedin_item("921")
+    write_queue(preferences, [queued])
+    fetch_pending_linkedin(
+        preferences,
+        pause_seconds=0,
+        page_fetcher=lambda _: (rendered_job_html(), "Business Analyst | Co | LinkedIn"),
+    )
+    paths = output_paths(preferences)
+    raw_before = paths["manual_imports"].read_bytes()
+    queue_before = paths["email_candidates"].read_bytes()
+
+    def redirected(url):
+        assert url == queued["canonical_url"]
+        observed = "https://www.linkedin.com/jobs/view/922"
+        if returned == "closed_browser":
+            raise LinkedInPageExpired(observed)
+        text = "Business Analyst\n" + "Requirements analysis and process modelling. " * 10
+        return LinkedInPageContent(observed, text, text, "Business Analyst | Co | LinkedIn")
+
+    stats = fetch_pending_linkedin(
+        preferences, pause_seconds=0, recheck_shortlist_size=1, include_seen=True, page_fetcher=redirected
+    )
+    assert stats["rechecked"] == stats["recheck_failed"] == 1
+    assert stats["recheck_expired"] == 0
+    assert "requested LinkedIn job" in stats["errors"][0]
+    assert paths["manual_imports"].read_bytes() == raw_before
+    assert paths["email_candidates"].read_bytes() == queue_before
+
+
+def test_structured_stop_takes_precedence_over_missing_identity_and_closure(tmp_path):
+    preferences = temp_preferences(tmp_path)
+    queued = [linkedin_item("931"), linkedin_item("932")]
+    write_queue(preferences, queued)
+    paths = output_paths(preferences)
+    visited = []
+
+    def stopped(url):
+        visited.append(url)
+        return LinkedInPageContent(
+            "https://www.linkedin.com/login",
+            "Sign in to LinkedIn. No longer accepting applications.",
+            "No longer accepting applications.",
+            "LinkedIn",
+        )
+
+    with pytest.raises(LinkedInStopRun, match="login_required"):
+        fetch_pending_linkedin(preferences, page_fetcher=stopped, sleeper=lambda _: pytest.fail("unexpected delay"))
+    assert visited == [queued[0]["canonical_url"]]
+    assert read_json(paths["email_candidates"]) == queued
+    assert not paths["manual_imports"].exists()

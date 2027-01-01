@@ -10,12 +10,6 @@ future_llm:
   enabled: false
 
 sources:
-  jobicy:
-    enabled: false
-    mode: api_feed
-    endpoint: https://jobicy.com/api/v2/remote-jobs
-    count: 100
-    user_agent: job-assistant/0.1 (+local single-user batch)
   headhunter:
     enabled: true
     mode: api_search
@@ -44,23 +38,6 @@ sources:
           - ON_SITE
           - HYBRID
         search_field: name
-  jooble:
-    enabled: false
-    mode: api_search
-    pages_to_fetch: 1
-    result_on_page: 50
-    requires_env:
-      - JOOBLE_API_KEY
-  arbeitnow:
-    enabled: false
-    mode: api_feed
-    pages_to_fetch: 10
-  greenhouse:
-    enabled: false
-    mode: target_company_only
-  lever:
-    enabled: false
-    mode: target_company_only
   email:
     enabled: true
     mode: imap_read_only
@@ -70,10 +47,6 @@ sources:
   linkedin:
     enabled: true
     mode: manual_or_explicit_playwright
-    manual_run_only: true
-  rvc:
-    enabled: true
-    mode: explicit_mcp_discovery
     manual_run_only: true
   telegram:
     enabled: true
@@ -91,11 +64,20 @@ sources:
     max_flood_wait_seconds: 300
     telegram_core_sources:
       - careerspace
-    telegram_trial_sources: []
-    telegram_excluded_sources:
+      - jobs_it
+      - evacuatejobs
+    telegram_trial_sources:
       - habrcareer_bot
       - g_jobbot
+      - tbilisi_work
       - myjobit
+      - zarubezhom_jobs
+      - analitiki_rabota
+      - wntdan
+      - careerstation_analyst
+      - projects_jobs
+    telegram_excluded_sources:
+      - jobs_pipe  # Temporarily unavailable on the connected account; previously core.
       - twinslashjobs
 
 queries:
@@ -492,8 +474,6 @@ scoring:
 outputs:
   directory: output
   raw_file: headhunter_raw.json
-  normalized_file: jobs_normalized.json
-  csv_file: jobs.csv
   headhunter_shortlist_file: shortlist_hh.md
   linkedin_shortlist_file: shortlist_li.md
   blocked_file: blocked_jobs.md

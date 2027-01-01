@@ -4,6 +4,7 @@ async function capturePage() {
   const [{ result }] = await chrome.scripting.executeScript({
     target: { tabId: tab.id },
     func: () => {
+      if (!/(^|\.)linkedin\.com$/i.test(location.hostname)) return null;
       function textFrom(selectors) {
         for (const selector of selectors) {
           const text = document.querySelector(selector)?.innerText?.trim();
@@ -26,6 +27,7 @@ async function capturePage() {
       };
     }
   });
+  if (!result) throw new Error("Open a LinkedIn vacancy page to capture it.");
   return result;
 }
 
@@ -44,7 +46,7 @@ async function save() {
     return;
   }
   const payload = await capturePage();
-  payload.source_label = document.getElementById("source").value;
+  payload.source_label = "linkedin";
   payload.vacancy_title = document.getElementById("vacancy-title").value.trim();
   payload.company = document.getElementById("company").value.trim();
   const response = await fetch("http://127.0.0.1:8765/api/v1/manual-capture", {
@@ -61,6 +63,10 @@ async function save() {
     status.textContent = "Saved. Opened next queued job.";
   } else if (result.warning) {
     status.textContent = "Saved, but the next job could not be opened.";
+  } else if (result.status === "duplicate") {
+    status.textContent = "Already saved. No next job was opened.";
+  } else if (!result.queue?.matched) {
+    status.textContent = "Saved. This job was not in the queue.";
   } else {
     status.textContent = "Saved. No pending jobs remain.";
   }

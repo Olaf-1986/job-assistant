@@ -15,7 +15,7 @@ current scope.
 Email errors are sanitized and isolated so successful source data can continue through rebuild and export. Email is an
 ingestion stage, not another automatic vacancy-source fetch.
 
-Every active raw vacancy passed to normalization has an explicit `__source` of `headhunter`, `linkedin`, `telegram`, or `rvc`. The shared pipeline
+Every active raw vacancy passed to normalization has an explicit `__source` of `headhunter`, `linkedin`, or `telegram`. The shared pipeline
 then normalizes, deduplicates, filters, scores, and persists/exports records. Missing, unknown, or conflicting raw source
 markers are errors; legacy persisted records receive their source only at their known persistence boundary.
 Description-language eligibility uses the shared `languages.accepted` allowlist (`en`, `ru`, `es`), validated to reject
@@ -32,8 +32,7 @@ example, remain excluded. Fluency/proficiency/native-language prefixes accept or
 both full descriptions and requirements sections are checked.
 Different-URL reposts are deduplicated only when normalized company and title are exact and substantive description
 word multisets overlap by at least 98%, in addition to the existing exact identity keys.
-Known monthly salary maxima at or below `200,000 RUB` equivalent are blocked. With no maximum, known minima below
-`150,000 RUB` equivalent are also blocked; USD and GEL use the configured rule-of-thumb conversion constants.
+The two net monthly checks are independent: block a known maximum strictly below `200,000 RUB` or a known minimum strictly below `150,000 RUB`. Equality alone passes. See [README quality rules](README.md#quality-rules) for units and examples.
 These are net thresholds; an unspecified basis is assumed net. Structured gross markers are preserved. The user's
 screening assumption uses gross / (1 + 13/87), equivalently gross × 87/100 for Russia; other markets ignore the
 stated Georgia 1%. Explicit `hiring_country`
@@ -47,13 +46,20 @@ and below threshold. Mixed or unknown offers remain available for review with a 
 Remote technology/client references and negated remote options do not establish remote work; hours are unrestricted.
 Mandatory Spanish C1/C2/fluent/native requirements are blocked independently of the ru/en/es description allowlist.
 Remote geography uncertainty is warning-only for normal shortlist eligibility, including ambiguous Europe/EMEA
-labels; explicit restrictions, unknown work modes needing review, and RVC's prior review requirement stay blocking.
+labels; explicit restrictions and unknown work modes needing review stay blocking.
 Shortlist cards omit role-relevance/employment rows, combine match evidence, and omit identical warning sets
 across multiple displayed cards; warnings remain in structured exports. Detailed fields remain in JSON/CSV. No percentage-match threshold is enabled.
-Bank of Georgia is permanently excluded. Reiz tech, Specific-Group, Keepgo, Dotmatics, Mad Brains, Selecty, Sibedge,
-and Научсофт are excluded through 6 November 2026 inclusive; the existing Andersen exclusion lasts through 8 November.
+For the current employer list and inclusive expiry dates see `blockers` in [config/preferences.yaml](config/preferences.yaml).
 
 ## Ingestion Boundaries
+
+Application exclusions ([specification](specs/application-history.md)) come from persistent `application_history.json`: restricted Gmail subject searches use
+`CHARSET UTF-8` and a literal, while `application-record URL [URL ...]` records explicit user confirmations offline.
+Shared rebuilds reapply both kinds after deduplication. Unmatched email evidence does not block by title alone;
+shortlists and summaries disclose missing history or unresolved evidence. Existing bound identities are not reassigned.
+HH archive flags, confirmed unavailable audit flags and passed deadlines block saved records. LinkedIn duplicate
+captures retain new closure observations, and closures found before a protective stop still trigger a local rebuild.
+Saved raw descriptions remain available. Publication age alone is not treated as closure evidence.
 
 ### HeadHunter
 
@@ -66,12 +72,12 @@ and Научсофт are excluded through 6 November 2026 inclusive; the existin
 
 ### Email
 
-- IMAPS opens only the configured mailbox in read-only mode and fetches with `BODY.PEEK[]`.
+- The alerts reader uses the configured mailbox; the distinct restricted applications reader searches Gmail All Mail by subject. Both are read-only.
 - Messages are never deleted, moved, modified, or marked as read; credentials and full bodies are never logged.
 - Only trusted LinkedIn `/jobs/view/<id>` and HeadHunter `/vacancy/<id>` URLs are accepted. Arbitrary links are not
   followed.
 - LinkedIn URLs are queued without fetching LinkedIn. Normal reruns are idempotent by IMAP UID and Message-ID.
-- Derived/local state consists of `email_candidates.json`, `linkedin_email_queue.md`, and `email_state.json`.
+- The candidate ledger, derived Markdown queue, scoped UID/Message-ID checkpoint and any changed HH raw share a recoverable publication. See [Persistence](README.md#persistence) for retries and legacy state.
 
 ### LinkedIn
 
@@ -125,44 +131,25 @@ and Научсофт are excluded through 6 November 2026 inclusive; the existin
   for conservative removal-review evidence. Removal review is emitted only for consecutive three-day windows. It never
   modifies configured source lists.
 
-### RVC
-
-- Explicit `rvc-discover` performs one anonymous MCP search with at most ten cards; no pagination, retry, browser,
-  scheduler or automatic detail fan-out. It never runs from `fetch`, `fetch-all`, or `qf all`.
-- `output/rvc_raw.json` is a versioned store of cards, first/last seen timestamps, run history and user reviews.
-  Pending cards are not pipeline inputs. Rediscovery preserves reviewed text, publication dates and review status.
-  Invalid stored data stops processing without moving or replacing the file.
-- `rvc-review` takes a local JSON review with full text, original publication timestamp and affirmative location/open
-  checks, or marks a candidate rejected/expired. Reviews are idempotent by RVC identity. Publication never falls back
-  to discovery time. Country/relative-age metadata from MCP is insufficient to confirm eligibility or freshness.
-- Reviewed records use the shared pipeline and source provenance; existing filters remain authoritative. Successful
-  review persistence precedes export so a failed rebuild is retryable. Rejection/expiry preserves prior descriptions.
-- `rvc-audit` measures current local overlap, incremental eligibility and review minutes. Its two-week assessment
-  needs two distinct observation dates and completed reviews; three additional eligible records is the proposed
-  threshold. No conclusion about global LinkedIn exclusivity is made.
-- Provider questions about retention, scheduling and full-text access are drafted in `docs/rvc-access-questions.md`.
-  They have not been sent or answered. Automated enrichment and periodic collection remain planned possibilities.
-
 ## Authoritative Data and Rebuilds
 
 Combined output is derived only from the latest successful HeadHunter raw store, persisted LinkedIn extension,
-Playwright, or manual captures, persisted Telegram raw records, and reviewed records in the RVC store.
+Playwright, or manual captures, and persisted Telegram raw records.
 An old `combined_jobs.json` is never an
 authoritative input.
 
 `combined_shortlist.md` is the canonical Markdown shortlist of the latest completed publication. `qf all` and
 unscoped `shortlist` include all available saved sources; `qf hh|li|tg` and `shortlist --source` restrict it to the
 selected source. Every shared export refreshes the source-attributed views
-`shortlist_hh.md`, `shortlist_li.md`, `shortlist_tg.md`, and `shortlist_rvc.md`; the legacy generic `shortlist.md` is not written.
+`shortlist_hh.md`, `shortlist_li.md`, and `shortlist_tg.md`; the legacy generic `shortlist.md` is not written.
 Available means valid authoritative stored data passing the shared pipeline, including earlier successful imports
 when this run's source refresh failed, was disabled or was skipped. Missing stores are empty; damaged stores stop
-rebuilding. Saved reviewed RVC entries can participate without running discovery. Saved fallback records may be stale.
-The `qf` window scopes collection/rechecking and source-specific candidates/views; the all-source canonical candidate
-pool is not date-trimmed. Undated records remain eligible.
+rebuilding. Saved fallback records may be stale.
+The `qf` window scopes collection, rechecks and source-specific views. LinkedIn selection uses email receipt dates.
 
 `qf all` records independent HH, email, LinkedIn and Telegram stage results. A source error or LinkedIn protective
 stop ends that stage without bypass/retry and allows other sources and final rebuilding from valid stores.
-Console output and the final `summary.json` contain `success`/`skipped`/`error` stages and an overall `success` or
+Console output and the final `run_summary.json` contain `success`/`skipped`/`error` stages and an overall `success` or
 `partial` status. Any error yields exit 1 after publication; intentional skips alone yield 0. Source-specific `qf`
 also publishes the selected saved fallback and exits 1 on a source failure. Ctrl+C/abort stops the whole command.
 Authoritative-store damage and publication failures are fatal; they never become an apparently successful fallback
@@ -176,7 +163,12 @@ History uses shared canonical URLs, source-qualified IDs, company/title/location
 Normalized records and raw stores retain seen vacancies. Each final report and its new cumulative history are
 journaled together. A malformed history stops publication. A competing update requires retry.
 
-HeadHunter refreshes preserve LinkedIn, Telegram and reviewed RVC records. Failed or skipped HeadHunter/email work does not erase
+An unresolved Georgia-allowed versus Georgia-restricted conflict between saved copies is excluded from every
+shortlist without adding a delivery or a history alias. `geography_review.md` retains both copies' location evidence;
+see [Conflicting geography across copies](README.md#conflicting-geography-across-copies) for the recency rule and
+output fields. This does not change the treatment of ordinary unknown location or same-copy country alternatives.
+
+HeadHunter refreshes preserve LinkedIn and Telegram records. Failed or skipped HeadHunter/email work does not erase
 successful stored data. Repeated email ingestion, LinkedIn processing, Telegram message identities, vacancy IDs, and
 URLs remain idempotent.
 
@@ -190,7 +182,7 @@ full responses; unproven/tied freshness retains the existing record. Reimport re
 This uses the local clock, not HH publication dates, and leaves cross-source deduplication unchanged.
 
 HH/manual/Telegram raw reads now validate JSON structure, source identity and core fields without moving or repairing
-invalid files; RVC already used strict schema validation. Missing stores are valid first-run state. Legacy wrappers
+invalid files. Missing stores are valid first-run state. Legacy wrappers
 and LinkedIn markers remain compatible. Even a new HH replacement does not bypass validation of the old store.
 Derived-state `read_json` recovery policies remain separate.
 
@@ -204,5 +196,4 @@ filesystem-dependent. See README Persistence for recovery instructions and exact
 
 ## Scope Boundaries
 
-Arbeitnow, Jooble, Jobicy, Greenhouse, and Lever are disabled optional/legacy code paths and never enter `fetch-all`.
 Habr, Wellfound, Himalayas, Working Nomads, Built In, Dynamite Jobs, and Glassdoor are not active sources.

@@ -37,7 +37,6 @@ navigation.
 - `email`: read-only Gmail job-alert ingestion through IMAPS for trusted HeadHunter and LinkedIn vacancy links; it runs from `fetch-all` but is not a vacancy-source fetch.
 - `linkedin`: queued links can be processed either by manual current-page capture through the Chromium extension or by the explicit `linkedin-fetch` Playwright command.
 - `telegram`: explicit, read-only Telethon ingestion from configured channels/groups already joined by the account; it never runs from `fetch-all`.
-- `arbeitnow`, `jooble`, `jobicy`, `greenhouse`, and `lever`: legacy disabled/optional code paths; they never run from `fetch-all`.
 
 No Habr, Wellfound, or RSS workflow is part of the active project. Playwright is used only by the explicit LinkedIn queue workflow, with a dedicated local browser profile.
 
@@ -83,30 +82,25 @@ qf 1d all 25
 qf 2d hh 50
 qf 3d li 20
 qf 1w tg 30
+qf 10d tg 5
+qf 10d li 5
 qf 2w all 50
 qf 3w hh 100
 qf 1m all 50
 ```
 
-Windows are `1d`, `2d`, `3d`, `1w`, `2w`, `3w`, and `1m`; sources are `all`, `hh`, `li`, and `tg`.
-`SIZE` temporarily controls the generated shortlist length without editing `preferences.yaml`. `all` explicitly runs the
-normal HH/email workflow followed by LinkedIn queue processing and read-only Telegram ingestion. LinkedIn is
-queue-driven: `qf` processes every pending item inside `WINDOW`, using `published_at` or the email queue's
-`received_at` fallback; there is no separate `qf` LinkedIn limit. Records with neither date remain eligible. Before
-export, `qf` opens the current LinkedIn
-shortlist candidates (and enough replacements for any closed entries), checks the vacancy content for an explicit
-`No longer accepting applications` marker, and persists closed status as a blocker. The same check is available with
-`linkedin-fetch --recheck-shortlist`; optionally pair it with `--since-days DAYS`. Normal LinkedIn page delays
-and stop conditions still apply. Telegram uses the window on its initial read, while existing checkpoints still take
-precedence. Add `--force` only when another successful HH fetch is intentional.
-`output/combined_shortlist.md` is the canonical shortlist for the most recent completed publication: `qf ... all ...` includes all available sources,
-while `qf ... li ...` (and other source-specific aliases) limits it to the selected source and publication window.
-`shortlist --source hh|li|tg|rvc` has the same source scope; `shortlist` without `--source` uses all saved sources.
-Every shared export also refreshes `output/shortlist_hh.md`, `output/shortlist_li.md`, `output/shortlist_tg.md`
-and `output/shortlist_rvc.md` as views of their respective sources. The old `output/shortlist.md` is no longer part
-of the pipeline. Fetch/import commands by themselves rebuild the combined view; the final step of a source-specific
-`qf` sets its requested scope. In `all` mode, `WINDOW` bounds collection/rechecking, not the age of the saved
-all-source canonical candidates. Source views apply the supplied publication window; undated records remain eligible.
+Windows are `1d`, `2d`, `3d`, `1w`, `10d`, `2w`, `3w`, and `1m`. Sources are `all`, `hh`, `li` and `tg`.
+`SIZE` temporarily controls shortlist length without editing preferences. In all mode, HH/email runs
+first, followed by LinkedIn queue processing and read-only Telegram ingestion. Use `--force` only for
+another intentional HH fetch. Telegram checkpoints take precedence over the initial read window.
+
+Quick fetch processes all pending LinkedIn jobs in the window and rechecks eligible candidates with
+`--since-days`. LinkedIn selection in quick fetch uses email receipt dates. Standalone
+`linkedin-fetch --recheck-shortlist` also accepts `--recheck-all-saved`.
+
+`output/combined_shortlist.md` is the canonical delivery. Use `shortlist --source hh|li|tg` to publish
+a single-source view from saved data or unscoped `shortlist` to include all available sources.
+Shared exports refresh `output/shortlist_hh.md`, `output/shortlist_li.md` and `output/shortlist_tg.md`.
 
 Shortlist cards combine score, work format, language, salary and publication date on one line, and scoring reasons
 and matched signals on another. Role relevance and employment type remain in the structured exports but are omitted
@@ -119,13 +113,12 @@ Notepad++ also works; vacancy URLs remain visible.
 
 An available source has a valid authoritative store with eligible records, whether saved by this run or an earlier
 one. A failed, disabled or skipped refresh does not exclude its saved records from `all`. Missing stores contribute
-no records; damaged stores stop rebuilding. Reviewed saved RVC records can participate, but `qf` never starts RVC
-discovery. Fallback records have not necessarily been rechecked for freshness or continued availability.
+no records; damaged stores stop rebuilding. Fallback records have not necessarily been rechecked for freshness or continued availability.
 
 `qf all` runs HH/email, LinkedIn and Telegram independently. Source errors and LinkedIn protective stops are
 reported with their reasons; a LinkedIn stop ends that stage immediately, without retries or bypasses. Other
 independent stages continue, then the final shortlist is built from valid saved stores. The console and final
-`summary.json` record each stage as `success`, `skipped` or `error`, with overall `status: partial` and exit code 1
+`run_summary.json` record each stage as `success`, `skipped` or `error`, with overall `status: partial` and exit code 1
 if any stage failed. With no errors the exit code is 0, including intentional skips. Source-specific `qf` uses the
 same rule and can publish its saved fallback while returning 1. Ctrl+C or an explicit abort stops the whole command;
 storage/publication failures also stop it before any unsafe final rebuild. Earlier completed source writes remain
@@ -158,6 +151,20 @@ in that run also enter history. The shared identity rules below apply across sou
 combined vacancy stores retain seen records. The structured `previously_exported` field describes the comparison
 at selection time.
 
+### Conflicting geography across copies
+
+If deduplication finds two saved copies of the same vacancy and one explicitly allows remote work from Georgia
+while another explicitly restricts it, the vacancy is held for manual review, even with `--include-seen`.
+`output/geography_review.md` shows the conflicting source copies, locations and original wording. Ordinary
+shortlists, source views and `shortlist-deduplicated` omit the vacancy; the conflict adds no delivery or history alias.
+The shared run summary counts these cases as `geography_review_count`; `combined_jobs.json` and CSV keep the
+structured `geography_conflict_versions` evidence. The review report is regenerated from the available saved copies.
+
+A reliably newer complete version with a comparable posting timestamp and shared vacancy identity can supersede
+the older evidence. Fetch times, email receipt times, ties, and a newer repost on another platform do not establish
+supersession. `Germany or Georgia` within one copy is an alternative, not a conflict between copies. Missing
+geography alone does not trigger this rule.
+
 On first publication the exporter seeds the history from ranked vacancy links in available canonical, deduplicated,
 and legacy shortlist snapshots, including saved repair copies. It also retains identities from
 `recovered_shortlist_state.json` together with the original evidence and exclusions. A matching historical
@@ -177,19 +184,20 @@ Combined outputs under `output/` are derived data. They are rebuilt only from th
 - latest successful `output/headhunter_raw.json`;
 - LinkedIn records stored in `output/manual_imports.json` by the extension, explicit `linkedin-fetch`, or explicit manual import.
 - Telegram records stored in `output/telegram_raw.json` by explicit `telegram-fetch` runs.
-- Reviewed full-description records in `output/rvc_raw.json`; pending RVC cards are excluded.
 
 Shared deduplication uses canonical URLs and source IDs, exact normalized descriptions, and company/title/location
 identity. The company/title/location key is sufficient on its own, even when URLs, IDs, or descriptions differ;
 the user accepts this tradeoff for otherwise indistinguishable titles. Text inside parentheses is part of the title.
 Another rule matches different-URL reposts when normalized company and title are exact and substantive descriptions
-have at least 98% word-multiset overlap.
+have at least 98% word-multiset overlap. A Telegram post URL or recruiter handle is a contact/provenance link, not a vacancy ID: one post can contain several openings. An exact provider ID or vacancy link can establish an alias to a delivered card; a similarity-only match is not remembered as a new delivery.
 
-Email ingestion also writes derived `output/email_candidates.json`, `output/linkedin_email_queue.md`, and `output/email_state.json`. These files are derived/local state and are safe to rebuild from the configured mailbox.
+Email ingestion writes `output/email_candidates.json`, `output/linkedin_email_queue.md`, and `output/email_state.json`.
+Re-importing can recover vacancy links from messages still available in the configured mailbox within the selected lookback period.
+Back up `output/email_candidates.json`: it is the processing ledger, not just a derived report. A non-dry sync journals this ledger, the queue view, the mailbox checkpoint and any updated HH raw snapshot as one recoverable set. A failed HH lookup remains pending for a later explicit sync, even if the message has left the lookback window. A normal rerun does not resurrect already imported records after a successful empty HH search. `--full-refresh` rescans the selected window, refreshing HH entries found there without resetting completed LinkedIn entries. Checkpoints are scoped to the account, mailbox and IMAP UIDVALIDITY. A legacy unscoped checkpoint triggers a one-time rescan; keep the candidate ledger.
 
 Telegram checkpoints and deterministic extraction failures are stored separately in `output/telegram_checkpoints.json`
 and `output/telegram_failures.json`. Rebuilds do not trust old `combined_jobs.json`. Failed or skipped HeadHunter runs
-do not replace valid LinkedIn, Telegram or reviewed RVC records with empty output.
+do not replace valid LinkedIn or Telegram records with empty output.
 
 Both `fetch` and `fetch-all` replace the HeadHunter snapshot only after a **complete successful search**, including
 an empty result (`[]`). A failed, incomplete or skipped search preserves the preceding snapshot. Completeness requires
@@ -208,17 +216,16 @@ record is retained. Repeated imports keep one record per HH ID. These rules do n
 or complete-snapshot replacement, including a successful empty snapshot. Receipt-time ordering assumes a reliable
 local clock; HH publication dates are not used as update timestamps.
 
-Authoritative HH, manual/LinkedIn, Telegram and RVC stores are read strictly. Missing files are allowed on the first
+Authoritative HH, manual/LinkedIn and Telegram stores are read strictly. Missing files are allowed on the first
 run; existing malformed JSON, invalid record containers, incompatible source markers or invalid core fields stop
 processing with a content-free error. The original file stays in place, including when a replacement HH result is
 available. Existing wrapped/unwrapped records and legacy LinkedIn source markers remain supported. An HH record
 without a title is rejected at the read boundary instead of being silently dropped by normalization. Repair invalid
 data before retrying.
-The older `read_json` quarantine/fallback behavior remains limited to its other callers, such as derived queue/status
-and checkpoint state; it is not used to recover these authoritative stores.
+The email candidate queue and its checkpoint are also strict: a damaged ledger stops the run, not an empty replacement. Other callers such as derived source status have their own recovery semantics. If a publishing command first restores a pending final delivery, it stops so that you can read the restored shortlist. Run the command again only to request another delivery.
 
-`export_all` prepares a complete publication before replacing any destination: HH raw, normalized/combined JSON,
-both CSV files, canonical and source-specific shortlists, blocked/role-review Markdown and summary. Every source
+`export_all` prepares a complete publication before replacing any destination: HH raw, `combined_jobs.json`,
+`combined_jobs.csv`, canonical and source-specific shortlists, blocked/role-review Markdown and summary. Every source
 view is refreshed, including empty ones. The publication keeps prepared bytes and checksums under
 `output/.publication-stage-*` and writes `output/.publication.json` before any replacement. Summary is replaced last.
 A write/replace failure or process interruption after that point leaves the journal, so mixed results are detectable.
@@ -241,7 +248,7 @@ exports use a flushed temporary file and replacement instead of truncating the d
 These sequential replacements are **not an atomic multi-file transaction**. External readers can see intermediate
 files during publication and must coordinate with writers; the journal makes interruption visible but does not give
 readers a snapshot. Run one ingestion/rebuild command at a time per output directory: the publication lock protects
-publication/recovery, not the entire read/modify/write workflow. Source-first LinkedIn/Telegram/RVC ingestion and
+publication/recovery, not the entire read/modify/write workflow. Source-first LinkedIn/Telegram ingestion and
 email/status state remain separate from the combined report publication; if ingestion stops before export, rerun
 `shortlist` to bring reports up to date with saved sources. Prepared files are flushed; directory syncing is used
 where supported. Windows/WSL file replacement is supported without renaming open temporary files, but power-loss
@@ -250,15 +257,14 @@ journal is recovery state, not a substitute for backups.
 
 ## HeadHunter
 
-Use `--last day`, `--last 3-days`, `--last week`, or `--last 2-weeks` with `fetch` or `fetch-all` for a quick
+Use `--last day`, `--last 3-days`, `--last week`, `--last 10-days`, or `--last 2-weeks` with `fetch` or `fetch-all` for a quick
 publication-date window. HeadHunter receives the corresponding official API `period` value; on `fetch-all`, the email
 alert lookback uses the same window. Omitting `--last` preserves the configured HH behavior and the existing 30-day
 email lookback. LinkedIn remains queue-driven, while Telegram keeps its explicit `--since-days` option.
 
-Bank of Georgia vacancies are permanently blocked because its roles require fluent Georgian. Andersen remains
-temporarily blocked through 8 November 2026 inclusive. Reiz tech, Specific-Group, Keepgo, Dotmatics, Mad Brains,
-Selecty, Sibedge, and Научсофт are temporarily blocked through 6 November 2026 inclusive; those exclusions expire
-automatically on 7 November 2026.
+Permanent and dated employer exclusions are listed in [config/preferences.yaml](config/preferences.yaml).
+`until` is inclusive: the day after it, the temporary exclusion no longer blocks a vacancy. A dated entry
+remaining in the configuration is not evidence that the employer is still blocked.
 
 HeadHunter uses configured official API search groups:
 
@@ -268,61 +274,60 @@ HeadHunter uses configured official API search groups:
 - optional OAuth through `HH_ACCESS_TOKEN` if `require_authentication: true` is configured.
 
 The connector does not use Playwright, browser automation, CAPTCHA bypasses, or live requests in tests.
+An explicit `archived: true` response blocks a HeadHunter vacancy even without an archive date.
+An availability audit can retain a confirmed HTTP 404/410 as `__hh_unavailable` on the saved raw record;
+normalization blocks that record without deleting its successful description. Network/authentication errors are
+not closure evidence.
+The shared filter also blocks passed application deadlines. Publication age alone is not a closure signal.
 
-## RVC discovery pilot
-
-RVC is an explicitly invoked discovery source using its [public MCP](https://app.rvc.global/for-ai).
-Each invocation makes one search and returns at most ten teaser cards. RVC never runs from `fetch`, `fetch-all`,
-or `qf all`. It requires no account, API key or browser. Optional periodic collection and automatic full-description
-access remain subject to the [open questions for RVC](docs/rvc-access-questions.md); the draft has not been sent.
-
-```bash
-uv run python -m job_assistant rvc-discover --query "Business Analyst" --country GE --since-days 14 --limit 10
-uv run python -m job_assistant rvc-queue
-uv run python -m job_assistant rvc-audit
-```
-
-Use `--worldwide` for worldwide remote or `--dry-run` for a live search with no local writes. Configured accepted
-languages are passed to RVC. A country search includes every work arrangement; onsite/hybrid eligibility still
-requires the existing Tbilisi check during review. `since-days` is only an RVC discovery filter: its relative age
-and cutoff may reflect ingestion, and its inferred country labels can disagree with the vacancy description.
-A truncated response is reported without walking further result pages. Errors, access barriers and rate limits
-stop the invocation without retries or modifying successful stored candidates.
-
-Saved candidates live in `output/rvc_raw.json`. This versioned store contains discovery history, review status and
-user-provided descriptions. Pending cards never enter combined outputs or shortlists. Repeated discovery preserves
-their first-seen date and every existing review, including rejected/expired status. A malformed RVC store stops
-processing and is retained unchanged. It is not silently repaired or replaced.
-
-For an actual candidate, copy [the review example](docs/rvc-review.example.json) to an ignored file under
-`input/manual/` and replace every example value with verified vacancy information. Provide the full description,
-original publication timestamp with timezone, actual employer, work arrangement and location; confirm that the
-position is open and permits work from Georgia. An employer URL is optional and is never fetched. Missing full
-text, missing confirmations and a future publication date are rejected. Discovery time never substitutes for the
-publication date. The confirmations attest to the user's review; the software cannot verify them independently.
+## Application emails and exclusion history
 
 ```bash
-uv run python -m job_assistant rvc-review MASKED_ID --file input/manual/rvc-review.json --minutes 5
-uv run python -m job_assistant rvc-review MASKED_ID --reject --minutes 1
-uv run python -m job_assistant rvc-review MASKED_ID --expired --minutes 1
-uv run python -m job_assistant shortlist --source rvc --since-days 14 -n 5
+uv run python -m job_assistant email-applications-sync
+uv run python -m job_assistant email-applications-sync --dry-run
+uv run python -m job_assistant email-applications-sync --rescan
+uv run python -m job_assistant application-record https://www.linkedin.com/jobs/view/1234567890
 ```
 
-Choose exactly one review action. `--minutes` is the total effort for this candidate, so repeating the command
-does not double-count it; omitting it preserves the previous value. Reviewed descriptions enter the shared
-normalize, deduplicate, filter, score and export
-pipeline; acceptance into the review store does not override any blocker. Rejected/expired reviews retain prior
-descriptions and block the record on subsequent rebuilds. Reviews are saved before derived exports; if export fails,
-rerun after fixing the local error. HeadHunter refreshes preserve the RVC store. The RVC view is `shortlist_rvc.md`.
+`application-record URL [URL ...]` records your explicit confirmation of an application and rebuilds locally.
+It supports HH and LinkedIn vacancy URLs, keeps user confirmations separate from email evidence, and is idempotent.
+Use it when an application has no matching confirmation email; it makes no external requests.
 
-`rvc-audit` is local and read-only. It reports pending/rejected/expired candidates, reviewed eligibility, overlap
-with saved LinkedIn records, additional eligible records absent from other current stores, truncation and review
-minutes. These are local coverage metrics, not estimates of the whole LinkedIn catalog. The first successful saved
-search starts the two-week observation period; dry runs do not start it. Evaluation requires at least two distinct
-search dates and completed reviews. The proposed continuation threshold is three additional eligible vacancies.
-The audit advises only and never changes source configuration or schedules another search.
+`email-applications-sync` uses the existing Gmail IMAP credentials and selects Gmail's All Mail folder read-only.
+It searches the entire incoming history, including archived mail, with Gmail's server-side **subject** search for
+configured target roles plus project-manager titles. The sender can be HH or any employer/ATS. Sent mail and
+drafts are excluded. Spam and Trash are outside Gmail All Mail. It fetches only the matching messages' headers,
+checks the subject again, then fetches bodies with `BODY.PEEK`. Unrelated subjects and recognizable job digests
+do not have their bodies downloaded. Failed restricted searches never fall back to reading the mailbox broadly.
+The restricted IMAP search declares `CHARSET UTF-8` and sends the query as a UTF-8 literal, including Russian roles.
+
+Only explicit application evidence in the subject or body (including confirmations and rejections) creates an exclusion. Invitations to
+apply and job alerts do not prove an application. Job IDs/links identify the application; recommendation-footer
+links are ignored. When there is no job link, one exact title-and-company match in the complete saved vacancy set
+can resolve it. Missing or ambiguous identities remain recorded but do not hide vacancies. Resolved identities
+are retained, so later openings cannot silently replace the target of an earlier email.
+Linkless subjects in the form `Role — Company` (also a spaced hyphen or pipe) use the same unique, exact pair check.
+IMAP header folding is compared after whitespace normalization, with Message-ID checked independently.
+
+`output/application_history.json` retains minimal application evidence and independent incremental checkpoints;
+`output/applications.md` shows the history and unresolved entries. Full email bodies and attachments are not saved.
+Confirmed applications are blocked through the shared duplicate identities after merging sources, so canonical,
+source-specific and deduplicated shortlists exclude them. Raw vacancy records and application history are preserved.
+The run summary includes `already_applied_count`, history availability and unresolved evidence counts.
+Canonical and source shortlists show when history is missing or application evidence remains unmatched.
+
+`fetch-all`, `email-sync`, and therefore `qf ... all ...` sync this restricted application history before their
+existing alert ingestion. The standalone command above reads only application-subject mail and rebuilds results;
+it does not run the separate JobAlerts reader. Collection windows and alert `--full-refresh` do not truncate or
+reset application history. `--rescan` revisits matching messages and can resolve an older unmatched entry without
+changing identities that were already resolved. `--dry-run`
+writes nothing. Tests use synthetic messages and fake IMAP exclusively.
 
 ## LinkedIn Capture
+
+Recapturing a saved vacancy with an explicit closure marker persists that closure while retaining its original
+description. English and Russian closure markers are recognized. If a later LinkedIn page triggers a protective
+stop, closures already observed in that run are still applied to local shortlists before the stop is reported.
 
 Start the local receiver:
 
@@ -408,7 +413,9 @@ history could otherwise advance a checkpoint past unread older messages. Add `--
 the adapter inspects up to the limit from each joined source, globally selects the newest messages up to that limit,
 then parses only that selection. `--show-targets` prints eligible vacancies after the shared normalization,
 deduplication, filtering, and scoring pipeline in the same score/publication-date order as the canonical shortlist.
-The parser never crawls application links.
+In both normal and `--dry-run` mode, Telegram ingestion may send an external HTTPS GET to a target vacancy’s
+public `apply_url` to read the linked page for role and location checks. If the page cannot be read, the Telegram
+message text is still used. It does not submit an application or crawl links found on that page.
 
 `telegram-fetch --since-days` accepts a deterministic read window of 1–90 days. A one-off dry-run recheck can
 temporarily add a previously removed source to the local allowlist, then restore the configured active sources.
@@ -420,7 +427,8 @@ rank and passed-vacancy count. These reports contain only vacancies that pass th
 deduplication, filtering, and scoring path. Telegram-derived shortlist entries include the original `@channel` and
 Telegram post URL alongside the copyable application URL.
 
-Vacancy detection, multi-vacancy splitting, title prefiltering, and extraction are deterministic. Candidate resumes,
+Vacancy detection, multi-vacancy splitting, title prefiltering, and extraction are deterministic. Posts tagged
+`#резюме` or `#resume` are rejected as candidate resumes, regardless of case. Other candidate resumes,
 news, courses, advertising, events, and under-specified link-only posts are rejected or recorded as extraction
 failures. Telegram content is never sent to an LLM, embeddings service, or other AI/ML system. Accepted records enter
 the existing deterministic normalize, deduplicate, filter, score, and export path used by HeadHunter and LinkedIn.
@@ -469,16 +477,16 @@ Run:
 uv run python -m job_assistant email-sync --since-days 30
 ```
 
-The IMAP client opens only the configured mailbox in read-only mode, uses `BODY.PEEK[]`, and never deletes, moves, modifies, or marks messages as read. Only trusted vacancy URL patterns are accepted: LinkedIn `/jobs/view/<id>` and HeadHunter `/vacancy/<id>` domains. LinkedIn links enter the shared queue for either user-triggered browser-extension capture or explicit `linkedin-fetch` processing; HeadHunter IDs are looked up through the official API.
+The alerts reader opens the configured mailbox read-only and uses `BODY.PEEK[]`. The separate applications check searches Gmail All Mail by target-role subject and fetches a body only after the header matches (see Application history). Neither reader moves, deletes or marks messages as read. Recognized LinkedIn job links enter the opt-in queue; HH IDs are looked up through the official API. A protective HH stop also stops email detail lookups during that run.
 
 ## Quality Rules
 
 - Unknown work mode is not treated as remote.
 - Remote roles with unconfirmed eligibility from Georgia remain in the shortlist with a warning. Broad labels such
-  as Europe/EMEA are not proof of a legal restriction; explicit restrictions still block. RVC records still require
-  user review and confirmation of eligibility from Georgia before entering the pipeline.
+  as Europe/EMEA are not proof of a legal restriction; explicit restrictions still block.
 - Onsite/hybrid outside Tbilisi is blocked.
-- Explicit Russia-only work-location restrictions are blocked.
+- Explicit Russia-only work-location restrictions are blocked (e.g. `удалённо (с территории РФ, UTC +3)`).
+  A time zone alone or the employer’s city in HeadHunter is not a remote-work residence restriction.
 - Russian citizenship by itself is not blocked.
 - Explicit requirements for languages other than Russian, English, or Spanish are blocked.
   This includes fluency requirements such as “Fluent in German, both written and spoken,” even when the
@@ -492,9 +500,7 @@ The IMAP client opens only the configured mailbox in read-only mode, uses `BODY.
   containing only the job header and promotional interface text are excluded as unidentified descriptions.
   Detection is local and rule-based, including Polish with or without accents, with no network or AI/ML service.
   Ambiguous descriptions are conservatively excluded, so some valid descriptions may need review.
-- A known maximum monthly salary of `200,000 RUB` or less is blocked. The comparison uses `1 USD = 87 RUB` and
-  `1 GEL (lari) = 33 RUB`; annual amounts are divided by 12. When no maximum is provided, a known minimum below
-  `150,000 RUB` monthly equivalent is also blocked. Missing salary bounds and unsupported currencies remain eligible.
+- Salary is blocked when the known maximum is **strictly below 200,000 RUB** **or** the known minimum is **strictly below 150,000 RUB**, in monthly net equivalents. Test each available bound independently: 149–250k fails; 150–200k passes the salary check. `1 USD = 87 RUB`, `1 GEL = 33 RUB`; yearly amounts are divided by 12. An absent bound is not zero. Unsupported currencies/periods do not establish a salary blocker. HH accepts structured `salary`/`salary_range`; a supplied range unit is not the payment frequency. Telegram text distinguishes “from” and “up to”, explicit periods and gross/net. The Russian phrase “за месяц” is an explicit monthly period, not an unknown qualifier (see [the Telegram salary boundary test](tests/test_pipeline_selection_audit.py)).
   Thresholds refer to net pay; an unspecified gross/net basis is treated as net. Explicit structured gross markers
   are retained. The user's screening assumption estimates Russian-market net as `gross / (1 + 13/87)`,
   equivalently `gross × 87/100`: 100 gross consists of 87 net and 13 tax.

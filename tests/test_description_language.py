@@ -1,8 +1,6 @@
 from datetime import UTC, datetime
 
 import pytest
-from pydantic import ValidationError
-
 from job_assistant.config import LanguagesConfig, load_preferences
 from job_assistant.deduplicate import deduplicate_vacancies
 from job_assistant.export import sorted_shortlist
@@ -10,6 +8,7 @@ from job_assistant.filters import apply_filters
 from job_assistant.language import detect_language
 from job_assistant.models import NormalizedVacancy
 from job_assistant.normalize import normalize_record
+from pydantic import ValidationError
 
 POLISH = (
     "Business Analyst. Requirements, responsibilities, experience, skills and analysis. "
@@ -65,7 +64,7 @@ def test_unsupported_and_unidentified_descriptions_fail_closed(text):
         ("es", "Buscamos experiencia en análisis de requisitos y documentación de procesos de negocio."),
     ],
 )
-@pytest.mark.parametrize("source", ["linkedin", "headhunter", "telegram", "manual", "jobicy"])
+@pytest.mark.parametrize("source", ["linkedin", "headhunter", "telegram", "manual"])
 def test_shared_filter_accepts_only_supported_description_languages(language, text, source):
     vacancy = NormalizedVacancy(
         source=source,
@@ -82,7 +81,7 @@ def test_shared_filter_accepts_only_supported_description_languages(language, te
     assert sorted_shortlist([filtered], 10) == [filtered]
 
 
-@pytest.mark.parametrize("source", ["linkedin", "headhunter", "telegram", "manual", "jobicy"])
+@pytest.mark.parametrize("source", ["linkedin", "headhunter", "telegram", "manual"])
 @pytest.mark.parametrize("description", [POLISH, POLISH_ASCII, "", "gibberish xyzzy"])
 def test_english_metadata_cannot_bypass_shared_description_blocker(source, description):
     vacancy = NormalizedVacancy(
@@ -193,7 +192,7 @@ def test_configuration_rejects_unsupported_description_languages(language):
         LanguagesConfig(accepted=["en", language], russian_penalty=0)
 
 
-@pytest.mark.parametrize("source", ["linkedin", "headhunter", "telegram", "manual", "jobicy"])
+@pytest.mark.parametrize("source", ["linkedin", "headhunter", "telegram", "manual"])
 @pytest.mark.parametrize("requirement_field", ["description_text", "requirements_text"])
 def test_english_description_with_mandatory_german_is_excluded(source, requirement_field):
     description = "Requirements analysis and stakeholder management. Work remotely with our team."

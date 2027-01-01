@@ -38,6 +38,20 @@ def pytest_configure(config):
     patch.setattr(socket.socket, "connect", offline_connect)
     patch.setattr(socket.socket, "connect_ex", offline_connect)
     patch.setattr(socket, "getaddrinfo", offline_resolve)
+    # Unit tests using the default preferences must never read real application
+    # emails/history. Tests of this store use their own temporary output directory.
+    from job_assistant import application_history
+    from job_assistant.config import load_preferences
+
+    real_outputs = load_preferences().outputs.output_dir().resolve()
+    load_history = application_history.load_application_history
+
+    def fixture_application_history(preferences):
+        if preferences.outputs.output_dir().resolve() == real_outputs:
+            return application_history.ApplicationHistory()
+        return load_history(preferences)
+
+    patch.setattr(application_history, "load_application_history", fixture_application_history)
     for name in tuple(os.environ):
-        if name.startswith(("HH_", "EMAIL_IMAP_", "TELEGRAM_", "JOOBLE_")):
+        if name.startswith(("HH_", "EMAIL_IMAP_", "TELEGRAM_")):
             patch.delenv(name)

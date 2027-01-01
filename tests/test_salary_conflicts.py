@@ -5,7 +5,6 @@ from datetime import UTC, datetime
 from itertools import permutations
 
 import pytest
-
 from job_assistant.config import load_preferences
 from job_assistant.deduplicate import SALARY_CONFLICT_WARNING, deduplicate_vacancies
 from job_assistant.export import _csv_bytes, _salary
@@ -53,7 +52,7 @@ def test_salary_conflict_retains_every_offer_and_does_not_depend_on_source_order
 @pytest.mark.parametrize("unknown", [False, True])
 @pytest.mark.parametrize("reverse", [False, True])
 def test_all_salary_offers_must_be_known_and_below_threshold_to_block(unknown, reverse):
-    offers = [offer("a", 220_000), offer("b", 200_000, currency="XTS" if unknown else "RUB", gross=False)]
+    offers = [offer("a", 220_000), offer("b", 199_999, currency="XTS" if unknown else "RUB", gross=False)]
     merged, _ = deduplicate_vacancies(offers[::-1] if reverse else offers)
     result = apply_filters(merged, load_preferences())[0]
     assert result.blocker is not unknown
@@ -69,6 +68,17 @@ def test_salary_variants_survive_serialization_and_repeated_merge():
     assert {v.source_id for v in result.salary_variants} == {"a", "b", "c"}
     assert len(result.salary_variants) == 3
     assert SALARY_CONFLICT_WARNING in result.warnings
+
+
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+def test_equal_salary_offers_keep_both_origins_when_a_third_offer_differs(order):
+    offers = [offer("a", 220_000), offer("b", 220_000), offer("c", 260_000)]
+    merged, _ = deduplicate_vacancies([offers[i] for i in order])
+    assert {(v.source_id, v.salary_max) for v in merged[0].salary_variants} == {
+        ("a", 220_000),
+        ("b", 220_000),
+        ("c", 260_000),
+    }
 
 
 def test_csv_retains_all_conflicting_salary_offers_with_their_sources():

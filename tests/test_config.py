@@ -3,8 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-
-from job_assistant.config import ConfigLoadError, load_preferences
+from job_assistant.config import ConfigLoadError, TelegramSourceConfig, load_preferences
 from job_assistant.env import load_project_env
 
 
@@ -19,13 +18,21 @@ def test_config_validation_accepts_default_preferences():
     assert preferences.sources.telegram.enabled is True
     assert preferences.sources.telegram.mode == "user_api_read_only"
     assert preferences.sources.telegram.manual_run_only is True
-    assert preferences.sources.telegram.core_sources == [
-        "careerspace",
-    ]
-    assert preferences.sources.telegram.trial_sources == []
-    assert "habrcareer_bot" in preferences.sources.telegram.excluded_sources
     assert not hasattr(preferences.sources, "habr_browser")
     assert not hasattr(preferences.sources, "wellfound_browser")
+
+
+def test_telegram_source_lists_resolve_enabled_channels():
+    telegram = TelegramSourceConfig.model_validate(
+        {
+            "enabled": True,
+            "telegram_core_sources": ["@Example_Core", "example_shared"],
+            "telegram_trial_sources": ["example_trial", "example_excluded", "example_shared"],
+            "telegram_excluded_sources": ["@Example_Excluded"],
+        }
+    )
+
+    assert telegram.enabled_sources == ["example_core", "example_shared", "example_trial"]
 
 
 def test_config_includes_temporary_andersen_exclusion():
@@ -67,6 +74,7 @@ def test_project_env_loads_without_overriding_shell_environment(monkeypatch, tmp
     )
     monkeypatch.delenv("JOB_ASSISTANT_TEST_FROM_ENV", raising=False)
     monkeypatch.setenv("JOB_ASSISTANT_TEST_PRECEDENCE", "from-shell")
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
 
     assert load_project_env(tmp_path) is True
 

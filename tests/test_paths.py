@@ -13,12 +13,11 @@ def test_output_paths_preserve_configured_keys_and_filenames(tmp_path):
 
     expected_filenames = {
         "raw": outputs.raw_file,
-        "normalized": outputs.normalized_file,
-        "csv": outputs.csv_file,
         "headhunter_shortlist": outputs.headhunter_shortlist_file,
         "linkedin_shortlist": outputs.linkedin_shortlist_file,
         "blocked": outputs.blocked_file,
         "role_review": outputs.role_review_file,
+        "geography_review": "geography_review.md",
         "summary": outputs.summary_file,
         "combined_json": outputs.combined_json_file,
         "combined_csv": outputs.combined_csv_file,
@@ -32,13 +31,13 @@ def test_output_paths_preserve_configured_keys_and_filenames(tmp_path):
         "linkedin_email_queue": outputs.linkedin_email_queue_file,
         "linkedin_rate_limit_state": "linkedin_rate_limit_state.json",
         "email_state": outputs.email_state_file,
+        "application_history": "application_history.json",
+        "applications": "applications.md",
         "telegram_raw": outputs.telegram_raw_file,
         "telegram_checkpoints": outputs.telegram_checkpoint_file,
         "telegram_failures": outputs.telegram_failures_file,
         "telegram_audit": outputs.telegram_audit_file,
         "telegram_shortlist": outputs.telegram_shortlist_file,
-        "rvc_raw": outputs.rvc_raw_file,
-        "rvc_shortlist": outputs.rvc_shortlist_file,
     }
     assert set(paths) == {"dir", *expected_filenames}
     assert paths["dir"] == tmp_path
