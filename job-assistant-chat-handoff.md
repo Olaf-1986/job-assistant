@@ -15,14 +15,14 @@ current scope.
 Email errors are sanitized and isolated so successful source data can continue through rebuild and export. Email is an
 ingestion stage, not another automatic vacancy-source fetch.
 
-Every active raw vacancy passed to normalization has an explicit `__source` of `headhunter`, `linkedin`, or `telegram`. The shared pipeline
+Every active raw vacancy passed to normalization has an explicit `__source` of `headhunter`, `linkedin`, `linkedin_posts` or `telegram`. The shared pipeline
 then normalizes, deduplicates, filters, scores, and persists/exports records. Missing, unknown, or conflicting raw source
 markers are errors; legacy persisted records receive their source only at their known persistence boundary.
-Description-language eligibility uses the shared `languages.accepted` allowlist (`en`, `ru`, `es`), validated to reject
+Outside Posts, description-language eligibility uses the shared `languages.accepted` allowlist (`en`, `ru`, `es`), validated to reject
 other configured codes. The local deterministic detector does not default unknown text to English or all Cyrillic to
 Russian. English headings, requirements excerpts, and manual language metadata cannot override the description.
-Unsupported or unidentified descriptions are hard-blocked across all sources; filtering rechecks merged descriptions
-after deduplication. LinkedIn's early language gate uses the same configured allowlist, including Spanish.
+For those sources unsupported or unidentified descriptions are hard-blocked. Shared filtering rechecks merged descriptions
+after deduplication. LinkedIn Jobs’ early language gate uses the same configured allowlist, including Spanish.
 For full-page captures, language detection isolates the job-description section and excludes promotional UI/footer
 text; header-only captures cannot qualify as English when the description is missing.
 This conservative rule-based detection may reject ambiguous supported-language descriptions; no AI/ML or live service
@@ -79,7 +79,7 @@ Saved raw descriptions remain available. Publication age alone is not treated as
 - LinkedIn URLs are queued without fetching LinkedIn. Normal reruns are idempotent by IMAP UID and Message-ID.
 - The candidate ledger, derived Markdown queue, scoped UID/Message-ID checkpoint and any changed HH raw share a recoverable publication. See [Persistence](README.md#persistence) for retries and legacy state.
 
-### LinkedIn
+### LinkedIn Jobs
 
 - Queue items are processed only by user-triggered current-page capture through the Chromium extension or explicitly
   invoked Playwright through `linkedin-fetch`.
@@ -97,6 +97,50 @@ Saved raw descriptions remain available. Publication age alone is not treated as
   candidates; `qf` processes every pending queue item in its requested freshness window without an additional item
   cap, then rechecks enough saved candidates for the requested LinkedIn shortlist size.
 - Extension and Playwright captures use explicit vacancy title/company data and enter the shared pipeline.
+
+### LinkedIn Posts · 1E
+
+**Offline implementation complete. Live acceptance pending.** The [operator guide](docs/linkedin-posts.md)
+covers settings, local import and opt-in review. `lj` keeps the Jobs key `linkedin` and historical view filename.
+`li` warns once. `lp` has its own source, store, stage metrics and delivery view. Only `lp-fetch` or
+`qf ... lp|all ...` can initiate Posts collection. Jobs and Posts use the same locked profile and rate-limit
+guard. A protective Jobs stop skips Posts. No scheduler, paid API or model call is involved.
+
+**1D evidence.** Under the local `.cache/ja7-pilot/01D/` archive, `semantic/results/manifest.json`
+pins the Python run `runs/8fe123c47e30ce75/`. Use that run for stage one and `semantic/results/` for
+the final report, decisions, eligible, review, incomplete and unavailable lists. The latter manifest
+also pins `semantic/labels.psv` and `semantic/live.jsonl`. The 38 synthetic checks reported in 1D
+are separate from the real labels and the current product tests. File digests and 300
+ordered key/version pairs match. All 300 archived records have unverified completeness.
+Python had 244 rejected and 56 for review (78 roles), zero eligible.
+The later interactive Codex pass used 14 batches, 66 validated replies including ten negative controls,
+and the separate link file had 55 visible and one unavailable among the 56. The link log has no text
+version. Its pinned checksum and exact rank/key matches support availability only for those observations. The unavailable post was
+already excluded by the semantic pass. The final result had 278 rejected, 22 for review (40 roles), zero
+eligible and zero expired. Four priority posts covered five roles. Eighteen posts had incomplete evidence.
+The 34 changes included foreign offices, residency limits, language, training and unrelated finance or
+pricing work. These labels came from the interactive session and its local corrections. They provide no
+independent accuracy estimate. Synthetic tests are separate. The earlier search ID and excerpt checks
+alone could not supply complete new texts with publication dates.
+
+**Implementation.** `lp_fetch.Browser` isolates navigation and response signals. `lp_dom` owns the
+card and menu adapters. The list seen in the pilot sometimes exposed identity only through the post menu.
+The redirect reader accepts only that control’s short references and reads Location without following it.
+See [menu, redirect and protective-stop tests](tests/test_linkedin_posts.py).
+`fetch_posts` owns budgets, query rotation and resumption. `lp_store.Store.current` groups only confirmed
+aliases and keeps reposts separate. `lp_text`, `lp_roles` and `lp_conditions` evaluate scoped statements.
+`lp_pipeline.prepare_posts` produces decisions and candidate records from saved observations on each
+authoritative rebuild. The same entry point supports offline review export. Only eligible candidates
+reach normalization. Shared hard filters, scoring, source projections, seen history and publication still
+apply. Deleting a post removes that channel independently of Jobs. No pilot files are runtime inputs.
+
+**Remaining risk.** Search markup, authentication, expansion and timestamp availability require a separate
+authorized live check. Relative dates, incomplete bodies and unverified identities cannot establish a dated
+eligible role. Ambiguous abbreviations, client locations, boilerplate and implicit shared conditions can still
+fool deterministic rules. Review unknowns against the original. Keep HTTP diagnostics, preview, deeper
+prefiltering, TTL and shared LinkedIn budgeting for later stages. The [offline regression tests](tests/test_linkedin_posts.py)
+cover role separation, scoped attribution, replay, protection, partial publication and delivery history.
+[Recovery tests](tests/test_storage_safety.py) exercise every destination including the three new views.
 
 ### Telegram
 
@@ -134,20 +178,21 @@ Saved raw descriptions remain available. Publication age alone is not treated as
 ## Authoritative Data and Rebuilds
 
 Combined output is derived only from the latest successful HeadHunter raw store, persisted LinkedIn extension,
-Playwright, or manual captures, and persisted Telegram raw records.
+Playwright or manual Jobs captures, versioned Posts observations and assessments, and Telegram raw records.
 An old `combined_jobs.json` is never an
 authoritative input.
 
 `combined_shortlist.md` is the canonical Markdown shortlist of the latest completed publication. `qf all` and
-unscoped `shortlist` include all available saved sources; `qf hh|li|tg` and `shortlist --source` restrict it to the
+unscoped `shortlist` include all available saved sources; `qf WINDOW hh|lj|lp|tg SIZE` and `shortlist --source` restrict it to the
 selected source. Every shared export refreshes the source-attributed views
-`shortlist_hh.md`, `shortlist_li.md`, and `shortlist_tg.md`; the legacy generic `shortlist.md` is not written.
+`shortlist_hh.md`, `shortlist_li.md`, `shortlist_lp.md` and `shortlist_tg.md`; the legacy generic `shortlist.md` is not written.
 Available means valid authoritative stored data passing the shared pipeline, including earlier successful imports
 when this run's source refresh failed, was disabled or was skipped. Missing stores are empty; damaged stores stop
 rebuilding. Saved fallback records may be stale.
-The `qf` window scopes collection, rechecks and source-specific views. LinkedIn selection uses email receipt dates.
+The `qf` window limits collection and rechecking. Posts require an in-window publication date even in all mode.
+Jobs uses email receipt dates in qf. Other sources keep their previous all-source fallback behavior.
 
-`qf all` records independent HH, email, LinkedIn and Telegram stage results. A source error or LinkedIn protective
+`qf all` records separate HH, email, Jobs, Posts and Telegram stage results. A source error or LinkedIn protective
 stop ends that stage without bypass/retry and allows other sources and final rebuilding from valid stores.
 Console output and the final `run_summary.json` contain `success`/`skipped`/`error` stages and an overall `success` or
 `partial` status. Any error yields exit 1 after publication; intentional skips alone yield 0. Source-specific `qf`
@@ -181,7 +226,7 @@ responses do not replace successful records. Legacy records without metadata rem
 full responses; unproven/tied freshness retains the existing record. Reimport remains idempotent by HH ID.
 This uses the local clock, not HH publication dates, and leaves cross-source deduplication unchanged.
 
-HH/manual/Telegram raw reads now validate JSON structure, source identity and core fields without moving or repairing
+HH/manual/Posts/Telegram raw reads now validate JSON structure, source identity and core fields without moving or repairing
 invalid files. Missing stores are valid first-run state. Legacy wrappers
 and LinkedIn markers remain compatible. Even a new HH replacement does not bypass validation of the old store.
 Derived-state `read_json` recovery policies remain separate.

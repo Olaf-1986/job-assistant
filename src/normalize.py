@@ -13,6 +13,7 @@ from .language import detect_language, detect_linkedin_content_language
 from .linkedin_content import _description_from_main_text, linkedin_description_for_language
 from .linkedin_policy import LINKEDIN_CLOSED_BLOCKER_REASON, has_linkedin_no_longer_accepting_marker
 from .location import classify_remote_eligibility, detect_allowed_city, detect_work_mode
+from .lp_pipeline import normalize_post
 from .models import NormalizedVacancy, RawRecord
 from .utils import canonical_url, normalize_space, slugify_text, utc_now
 
@@ -604,6 +605,7 @@ def normalize_records(raw_records: list[RawRecord], preferences: Preferences) ->
 
 
 _SOURCE_NORMALIZERS = {
+    "linkedin_posts": normalize_post,
     "headhunter": _normalize_headhunter_record,
     "linkedin": _normalize_linkedin_record,
     "telegram": _normalize_telegram_record,

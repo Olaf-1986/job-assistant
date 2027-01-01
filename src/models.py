@@ -91,6 +91,7 @@ class NormalizedVacancy(BaseModel):
 
 class StageResult(BaseModel):
     stage: str
+    metrics: dict[str, int | str] | None = None
     status: Literal["success", "skipped", "error"]
     reason: str | None = None
 

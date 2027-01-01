@@ -14,6 +14,7 @@ SOURCE_NAMES = [
     "headhunter",
     "email",
     "linkedin",
+    "linkedin_posts",
     "telegram",
 ]
 LINKEDIN_EXECUTION_MODE = "manual_or_explicit_playwright"
@@ -21,6 +22,7 @@ SOURCE_PRIORITIES = {
     "headhunter": "primary",
     "email": "read_only_alert_ingestion",
     "linkedin": "explicit_queue_processing",
+    "linkedin_posts": "explicit_posts",
     "telegram": "explicit_read_only_allowlist",
 }
 

@@ -97,7 +97,16 @@ class TelegramSourceConfig(BaseModel):
         return list(dict.fromkeys(source for source in configured if source not in excluded))
 
 
+class LinkedInPostsConfig(BaseModel):
+    enabled: bool = True
+    mode: Literal["explicit_posts"] = "explicit_posts"
+    queries_per_run: int = Field(default=2, ge=1, le=10)
+    pages_per_query: int = Field(default=1, ge=1, le=3)
+    max_posts: int = Field(default=10, ge=1, le=50)
+
+
 class SourcesConfig(BaseModel):
+    linkedin_posts: LinkedInPostsConfig = Field(default_factory=LinkedInPostsConfig)
     headhunter: HeadHunterSourceConfig
     email: EmailSourceConfig
     linkedin: LinkedInSourceConfig

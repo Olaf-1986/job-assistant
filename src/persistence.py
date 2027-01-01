@@ -9,6 +9,7 @@ from .export import export_all
 from .filters import apply_filters
 from .headhunter_state import successful_observation
 from .linkedin_queue import linkedin_job_id, load_queue
+from .lp_pipeline import PostBatch, prepare_posts
 from .models import BatchStats, NormalizedVacancy, RawRecord, with_raw_source
 from .normalize import normalize_records
 from .paths import output_paths
@@ -77,8 +78,9 @@ def rebuild_with_authoritative_vacancies(
     paths = output_paths(preferences)
     recover_publication(paths["dir"], preserve_delivery=paths["shortlist_history"])
     snapshot = load_history_snapshot(preferences)
+    posts = prepare_posts(preferences)
     hh_raw, vacancies, duplicates = prepare_authoritative_vacancies(
-        preferences, headhunter_raw, compare_history=False, snapshot=snapshot
+        preferences, headhunter_raw, compare_history=False, snapshot=snapshot, posts=posts
     )
     run_stats = stats or BatchStats()
     run_stats.duplicates_merged = duplicates
@@ -95,6 +97,7 @@ def rebuild_with_authoritative_vacancies(
         _authoritative_stores_validated=True,
         history=snapshot.shortlist,
         prepared_applications=snapshot.applications,
+        posts=posts,
     )
     return summary, vacancies
 
@@ -105,6 +108,7 @@ def prepare_authoritative_vacancies(
     *,
     compare_history: bool = True,
     snapshot: HistorySnapshot | None = None,
+    posts: PostBatch | None = None,
 ) -> tuple[list[RawRecord], list[NormalizedVacancy], int]:
     """Run the shared pipeline without exporting its derived outputs."""
     # Even a successful replacement must not hide a damaged existing store.
@@ -115,7 +119,9 @@ def prepare_authoritative_vacancies(
     hh_raw = _dedupe_headhunter_raw(stored_raw)
     linkedin_raw = read_linkedin_manual_raw(preferences)
     telegram_raw = read_telegram_raw(preferences)
-    all_raw = [*hh_raw, *linkedin_raw, *telegram_raw]
+    if posts is None:
+        posts = prepare_posts(preferences)
+    all_raw = [*hh_raw, *linkedin_raw, *telegram_raw, *posts.raw]
     if snapshot is None:
         snapshot = load_history_snapshot(preferences)
     vacancies, duplicates = evaluate_raw_batch(

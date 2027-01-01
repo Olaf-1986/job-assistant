@@ -39,7 +39,7 @@ def test_status_rewrite_omits_retired_source_and_company_list(tmp_path):
     write_json(path, {"lever": {}, "headhunter": {"company_list_status": "empty_company_list", "records": 3}})
     write_statuses(preferences, load_statuses(preferences))
     saved = read_json(path)
-    assert set(saved) == {"headhunter", "email", "linkedin", "telegram"}
+    assert set(saved) == {"headhunter", "email", "linkedin", "linkedin_posts", "telegram"}
     assert "company_list_status" not in saved["headhunter"]
     assert saved["headhunter"]["records"] == 3
 

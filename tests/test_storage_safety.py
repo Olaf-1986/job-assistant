@@ -366,6 +366,9 @@ OUTPUT_KEYS = (
     "geography_review",
     "headhunter_shortlist",
     "linkedin_shortlist",
+    "lp_shortlist",
+    "lp_review",
+    "lp_decisions",
     "telegram_shortlist",
     "summary",
 )

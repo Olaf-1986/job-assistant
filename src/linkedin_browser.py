@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from typing import Any, Callable, NoReturn
 
 from .linkedin_content import REQUIREMENTS_HEADING_MARKERS, VACANCY_SECTION_MARKERS, _description_from_main_text
@@ -278,12 +278,23 @@ def _expand_show_more(page: Any) -> None:
             return
 
 
+@contextmanager
+def profile_lock():
+    """Serialize browser ownership across Jobs, Posts and login processes on WSL."""
+    from .publication import _publication_lock
+
+    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    with _publication_lock(PROFILE_DIR):
+        yield
+
+
 def _playwright_page_fetcher(headless: bool = False) -> Callable[[str], LinkedInPageContent]:
     from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
     from playwright.sync_api import sync_playwright
 
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     with ExitStack() as startup:
+        startup.enter_context(profile_lock())
         playwright = startup.enter_context(sync_playwright())
         context = playwright.chromium.launch_persistent_context(str(PROFILE_DIR), headless=headless)
         startup.callback(context.close)
@@ -297,8 +308,10 @@ def _playwright_page_fetcher(headless: bool = False) -> Callable[[str], LinkedIn
                 response = page.goto(url, wait_until="domcontentloaded", timeout=60_000)
             except PlaywrightTimeoutError as exc:
                 _raise_page_timeout(page, "navigation did not complete", exc)
-            if response is not None and response.status == 429:
-                raise LinkedInStopRun("rate_limited", signal="http_429")
+            if response is not None and response.status in (401, 403):
+                raise LinkedInStopRun("login_required")
+            if response is not None and response.status in (429, 999):
+                raise LinkedInStopRun("rate_limited", signal="http_429" if response.status == 429 else "page_marker")
             _wait_for_linkedin_page_or_stop(page, require_substantive=False)
             _expand_show_more(page)
             _wait_for_linkedin_page_or_stop(page)
@@ -328,7 +341,7 @@ def run_login() -> None:
     from playwright.sync_api import sync_playwright
 
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-    with sync_playwright() as playwright:
+    with profile_lock(), sync_playwright() as playwright:
         context = playwright.chromium.launch_persistent_context(str(PROFILE_DIR), headless=False)
         page = context.pages[0] if context.pages else context.new_page()
         page.goto("https://www.linkedin.com/login", wait_until="domcontentloaded")

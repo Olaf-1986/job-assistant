@@ -170,6 +170,7 @@ def test_corrupt_history_blocks_even_opt_in_and_preserves_reports(prefs, command
 
 
 def test_qf_nested_rebuilds_publish_only_final_selection(prefs, monkeypatch):
+    prefs.sources.linkedin_posts.enabled = False
     paths = output_paths(prefs)
     prefs.sources.email.enabled = False
     write_json(paths["raw"], [{"record": REMOTE_BA}])

@@ -41,6 +41,7 @@ from .export import (
     export_shortlist,
 )
 from .linkedin_fetch import LinkedInFetchError, LinkedInStopRun, fetch_pending_linkedin, run_login
+from .linkedin_policy import STOP_REASONS
 from .linkedin_queue import (
     LinkedInQueueError,
     load_queue,
@@ -49,6 +50,8 @@ from .linkedin_queue import (
     select_candidate,
     validate_linkedin_queue,
 )
+from .lp_fetch import fetch_posts
+from .lp_pipeline import INSTRUCTION, SCHEMA, import_answers, import_observations, prepare_posts
 from .models import BatchStats, FetchOutcome, NormalizedVacancy, StageResult, fetch_outcome
 from .paths import output_paths
 from .persistence import (
@@ -153,7 +156,9 @@ class QuickWindow(str, Enum):
 class QuickSource(str, Enum):
     all = "all"
     headhunter = "hh"
-    linkedin = "li"
+    linkedin = "lj"
+    linkedin_posts = "lp"
+    legacy_linkedin = "li"
     telegram = "tg"
 
 
@@ -638,14 +643,17 @@ def linkedin_fetch(
         f"recheck_expired={stats['recheck_expired']} recheck_failed={stats['recheck_failed']} "
         f"pending_outside_window={stats['pending_outside_window']} dry_run={dry_run}"
     )
+    metrics = {key: value for key, value in stats.items() if type(value) is int}
     if stats.get("errors") or stats["extraction_failed"] or stats["recheck_failed"]:
         reason = (
             "; ".join(sanitize_error(error) for error in stats.get("errors", []))
             or "incomplete LinkedIn extraction/recheck"
         )
         console.print(f"[red]LinkedIn stage incomplete:[/red] {reason}")
-        raise SourceStageExit("linkedin", reason)
-    return StageResult(stage="linkedin", status="success")
+        error = SourceStageExit("linkedin", reason)
+        error.result.metrics = metrics
+        raise error
+    return StageResult(stage="linkedin", status="success", metrics=metrics)
 
 
 @app.command("telegram-login")
@@ -840,12 +848,96 @@ def import_manual(
     _print_summary(summary)
 
 
+@app.command("lp-fetch")
+def linkedin_posts_fetch(
+    since_days: int = typer.Option(7, "--since-days", min=1, max=90),
+    shortlist_size: int | None = typer.Option(None, "--shortlist-size", "-n", min=1, max=500),
+) -> StageResult:
+    """Collect bounded LinkedIn Posts. Use qf WINDOW lp SIZE for final publication."""
+    prefs = _load_or_exit(shortlist_size, publishing=True)
+    if not prefs.sources.linkedin_posts.enabled:
+        return StageResult(stage="linkedin_posts", status="skipped", reason="disabled in configuration")
+    try:
+        stats = fetch_posts(prefs, since_days)
+    except LinkedInFetchError as exc:
+        mark_status(prefs, "linkedin_posts", "error", error=str(exc))
+        console.print(f"[red]LinkedIn Posts stopped[/red] {sanitize_error(exc)}")
+        raise SourceStageExit("linkedin_posts", str(exc)) from exc
+    console.print("LinkedIn Posts", stats)
+    partial = stats["errors"] or stats["unknown_date"]
+    mark_status(
+        prefs,
+        "linkedin_posts",
+        "error" if partial else "success",
+        records=stats["complete"],
+        requests_made=stats.get("requests", stats["queries"] + stats["opened"]),
+        opened_vacancy_count=stats["opened"],
+        error="incomplete post evidence" if partial else None,
+    )
+    if partial:
+        error = SourceStageExit("linkedin_posts", "incomplete post text, date or availability")
+        error.result.metrics = stats
+        raise error
+    return StageResult(stage="linkedin_posts", status="success", metrics=stats)
+
+
+@app.command("lp-import")
+def lp_import(path: Path = typer.Argument(exists=True, dir_okay=False)):
+    """Ingest a local JSONL file of typed post observations. No network or delivery."""
+    prefs = _load_or_exit(publishing=True)
+    try:
+        count = import_observations(prefs, path)
+    except StoreError:
+        raise
+    except (ValueError, OSError):
+        console.print("Invalid or unreadable post observations. Nothing imported.")
+        raise typer.Exit(1) from None
+    console.print(f"LinkedIn Posts observations added: {count}")
+
+
+@app.command("lp-review-export")
+def lp_review_export(limit: int = typer.Option(5, "--limit", min=1, max=50)):
+    """Write pending masked LP cases with instructions and JSON schema. No model call."""
+    prefs = _load_or_exit(publishing=True)
+    paths = output_paths(prefs)
+    batch = prepare_posts(prefs)
+    cases = batch.pending[:limit]
+    data = "".join(json.dumps(case, ensure_ascii=False) + "\n" for case in cases)
+    publish_files(
+        paths["dir"],
+        {
+            paths["lp_exchange"]: data.encode(),
+            paths["lp_schema"]: json_bytes(SCHEMA),
+            paths["lp_instructions"]: INSTRUCTION.encode(),
+        },
+        expected_digests={paths["lp_store"]: batch.digest},
+    )
+    console.print(f"Exported {len(cases)} of {len(batch.pending)} masked LP cases.")
+
+
+@app.command("lp-review-import")
+def lp_review_import(
+    path: Path = typer.Argument(exists=True, dir_okay=False),
+    manual: bool = typer.Option(False, "--manual", help="Confirm against the original and record human review."),
+):
+    """Validate a JSONL reply and resume from the next unresolved case. No delivery."""
+    prefs = _load_or_exit(publishing=True)
+    try:
+        count = import_answers(prefs, path, manual)
+    except StoreError:
+        raise
+    except (ValueError, OSError):
+        console.print("Invalid, conflicting, unsafe or stale review. Nothing imported.")
+        raise typer.Exit(1) from None
+    console.print(f"LP assessments added: {count}")
+
+
 @app.command("qf")
 def quick_fetch(
     ctx: typer.Context,
     window: QuickWindow = typer.Argument(help="Lookback: 1d, 2d, 3d, 1w, 10d, 2w, 3w, or 1m."),
     source: QuickSource = typer.Argument(
-        help="all uses every valid saved source; hh/li/tg limit combined_shortlist.md to that source."
+        help="all includes hh/email, lj (Jobs), lp (Posts), tg. li deprecated. See combined_shortlist.md."
     ),
     shortlist_size: int = typer.Argument(min=1, max=500, help="Maximum shortlist entries."),
     force: bool = typer.Option(False, "--force", help="Allow another successful HeadHunter fetch today."),
@@ -858,16 +950,26 @@ def quick_fetch(
     run_summary.json; partial failure exits 1 after final publication. Ctrl+C stops
     everything. Storage/publication failures stop unsafe rebuilding.
     """
+    if source is QuickSource.legacy_linkedin:
+        typer.echo("Deprecated source 'li'. Use 'lj' for LinkedIn Jobs.", err=True)
+        source = QuickSource.linkedin
     fetch_window = window.fetch_window
+    linkedin_stopped = False
 
     stages: list[StageResult] = []
 
     def run_stage(name, callback, **kwargs):
+        nonlocal linkedin_stopped
         try:
             with defer_shortlist_publication():
                 result = ctx.invoke(callback, **kwargs)
         except SourceStageExit as exc:
             stages.append(exc.result)
+            if isinstance(exc.__cause__, LinkedInStopRun):
+                linkedin_stopped = True
+        except LinkedInStopRun as exc:
+            linkedin_stopped = True
+            stages.append(StageResult(stage=name, status="error", reason=sanitize_error(exc)))
         except (StoreError, PublicationError, OSError, ValidationError, json.JSONDecodeError):
             console.print(f"[red]{name}: storage/publication failure; qf stopped before final shortlist.[/red]")
             raise
@@ -878,7 +980,12 @@ def quick_fetch(
             stages.append(StageResult(stage=name, status="error", reason=sanitize_error(exc)))
             console.print(f"[red]{name} failed:[/red] {sanitize_error(exc)}")
         else:
-            stages.extend(result if isinstance(result, list) else [result or StageResult(stage=name, status="success")])
+            outcomes = result if isinstance(result, list) else [result or StageResult(stage=name, status="success")]
+            stages.extend(outcomes)
+            if name == "linkedin" and any(
+                stage.status == "error" and stage.reason in STOP_REASONS for stage in outcomes
+            ):
+                linkedin_stopped = True
 
     if source is QuickSource.all:
         run_stage("headhunter/email", fetch_all, force=force, shortlist_size=shortlist_size, last=fetch_window)
@@ -908,6 +1015,11 @@ def quick_fetch(
             include_seen=include_seen,
             since_days=window.days,
         )
+    if source in {QuickSource.all, QuickSource.linkedin_posts}:
+        if linkedin_stopped:
+            stages.append(StageResult(stage="linkedin_posts", status="skipped", reason="LinkedIn protective stop"))
+        else:
+            run_stage("linkedin_posts", linkedin_posts_fetch, since_days=window.days, shortlist_size=shortlist_size)
     if source in {QuickSource.all, QuickSource.telegram}:
         run_stage(
             "telegram",
@@ -927,6 +1039,7 @@ def quick_fetch(
         else {
             QuickSource.headhunter: "headhunter",
             QuickSource.linkedin: "linkedin",
+            QuickSource.linkedin_posts: "linkedin_posts",
             QuickSource.telegram: "telegram",
         }[source]
     )
@@ -967,7 +1080,7 @@ def qf_app() -> None:
 @app.command()
 def shortlist(
     source: str | None = typer.Option(
-        None, "--source", help="Optional view: headhunter (hh), linkedin (li), or telegram (tg)."
+        None, "--source", help="Optional view: headhunter (hh), linkedin (lj), linkedin_posts (lp), telegram (tg)."
     ),
     size: int | None = typer.Option(None, "--size", "-n", min=1, max=500, help="Shortlist entries for this run."),
     since_days: int | None = typer.Option(
@@ -979,13 +1092,13 @@ def shortlist(
     """Publish combined_shortlist.md for this run from valid authoritative stores.
 
     By default use all saved sources, including previous successful imports.
-    --source limits the canonical shortlist; shortlist_hh/li/tg.md are source views.
+    --source limits the canonical shortlist; shortlist_hh/li/lp/tg.md are source views.
     """
     preferences = _load_or_exit(size, publishing=True)
     source_key = _short_source_key(source) if source is not None else None
-    if source_key is not None and source_key not in {"headhunter", "linkedin", "telegram"}:
+    if source_key is not None and source_key not in {"headhunter", "linkedin", "linkedin_posts", "telegram"}:
         console.print(
-            "[red]--source supports headhunter (hh), linkedin (li), or telegram (tg).[/red]"
+            "[red]--source supports headhunter (hh), linkedin (lj), linkedin_posts (lp), telegram (tg).[/red]"
         )
         raise typer.Exit(1)
     published_since = datetime.now(UTC) - timedelta(days=since_days) if since_days is not None else None
@@ -1055,7 +1168,12 @@ def _load_or_exit(shortlist_size: int | None = None, *, publishing: bool = False
 
 
 def _short_source_key(source: str) -> str:
-    return {"hh": "headhunter", "li": "linkedin", "tg": "telegram"}.get(_source_key(source), _source_key(source))
+    key = _source_key(source)
+    if key == "li":
+        typer.echo("Deprecated source 'li'. Use 'lj' for LinkedIn Jobs.", err=True)
+    return {"hh": "headhunter", "li": "linkedin", "lj": "linkedin", "lp": "linkedin_posts", "tg": "telegram"}.get(
+        key, key
+    )
 
 
 def _tag_email_errors(errors: list[object]) -> list[str]:
@@ -1069,7 +1187,9 @@ def _tag_email_errors(errors: list[object]) -> list[str]:
 def _fetch_source(
     preferences, source: str, force: bool, since_days: int | None = None
 ) -> tuple[list[dict], BatchStats, str | None]:
-    source = _source_key(source)
+    source = _short_source_key(source)
+    if source == "linkedin_posts":
+        return [], BatchStats(errors=["Use qf WINDOW lp SIZE or lp-import."]), "explicit_posts"
     if source == "linkedin":
         message = (
             f"{LINKEDIN_EXECUTION_MODE}: use `uv run python -m job_assistant capture-server` "

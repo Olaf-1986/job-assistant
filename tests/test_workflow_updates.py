@@ -129,6 +129,7 @@ def seed_sources(preferences):
 
 
 def mock_qf_sources(monkeypatch, preferences, linkedin_error):
+    preferences.sources.linkedin_posts.enabled = False
     preferences.sources.email.enabled = False
     monkeypatch.setattr(
         "job_assistant.cli._fetch_source", lambda *a, **kw: ([], BatchStats(), "already_successful_today")
@@ -184,6 +185,7 @@ def test_qf_partial_linkedin_failure_continues_to_telegram_and_final_shortlist(m
         "headhunter": "skipped",
         "email": "skipped",
         "linkedin": "error",
+        "linkedin_posts": "skipped",
         "telegram": "success",
     }
     assert str(error) in result.output

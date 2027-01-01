@@ -141,7 +141,9 @@ def apply_hard_blockers(vacancy: NormalizedVacancy, preferences: Preferences) ->
     description = vacancy.description_text or ""
     if vacancy.source == "linkedin":
         description = linkedin_description_for_language(description)
-    vacancy.detected_language = detect_language(description)
+    # LP has already evaluated scoped content (without headline, tags or contact).
+    if vacancy.source != "linkedin_posts":
+        vacancy.detected_language = detect_language(description)
     text = lower_text(
         vacancy.title,
         vacancy.excerpt,
@@ -172,7 +174,8 @@ def apply_hard_blockers(vacancy: NormalizedVacancy, preferences: Preferences) ->
             expiry = expiry.replace(tzinfo=UTC)
         if expiry <= datetime.now(UTC):
             reasons.append("vacancy application deadline has passed")
-    if vacancy.detected_language not in preferences.languages.accepted:
+    allowed_languages = ("ru", "en") if vacancy.source == "linkedin_posts" else preferences.languages.accepted
+    if vacancy.detected_language not in allowed_languages:
         reasons.append(f"unsupported description language: {vacancy.detected_language}")
     company_exclusion = _active_company_exclusion(vacancy.company, preferences)
     if company_exclusion:
@@ -195,6 +198,11 @@ def apply_hard_blockers(vacancy: NormalizedVacancy, preferences: Preferences) ->
         reasons.append("pure customer-support role")
     # A conflict between copies is not a confirmed geographic ban. The
     # shortlist gate and the review report use the separate version evidence.
+    if vacancy.source == "linkedin_posts":
+        # Do not re-interpret a customer's country or an optional language as a hard condition.
+        vacancy.blocker_reasons = sorted(set(reasons))
+        vacancy.blocker = bool(reasons)
+        return vacancy
     if not vacancy.geography_conflict_versions:
         _apply_location_blockers(vacancy, text, reasons)
     for language in explicit_unsupported_language_requirements(text):

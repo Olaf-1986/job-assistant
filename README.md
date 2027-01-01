@@ -36,9 +36,10 @@ navigation.
 - `headhunter`: the only vacancy source executed by `fetch-all`, using the official HeadHunter vacancies API.
 - `email`: read-only Gmail job-alert ingestion through IMAPS for trusted HeadHunter and LinkedIn vacancy links; it runs from `fetch-all` but is not a vacancy-source fetch.
 - `linkedin`: queued links can be processed either by manual current-page capture through the Chromium extension or by the explicit `linkedin-fetch` Playwright command.
+- `linkedin_posts`: explicit [LinkedIn Posts search, local import and review](docs/linkedin-posts.md).
 - `telegram`: explicit, read-only Telethon ingestion from configured channels/groups already joined by the account; it never runs from `fetch-all`.
 
-No Habr, Wellfound, or RSS workflow is part of the active project. Playwright is used only by the explicit LinkedIn queue workflow, with a dedicated local browser profile.
+No Habr, Wellfound, or RSS workflow is part of the active project. LinkedIn Jobs and Posts share one dedicated, locked local browser profile. Only explicit LinkedIn workflows start Playwright.
 
 ## Commands
 
@@ -80,27 +81,42 @@ as `qf` while the project environment is active, or through `uv run qf` without 
 ```bash
 qf 1d all 25
 qf 2d hh 50
-qf 3d li 20
+qf 1w lj 20
+qf 1w lp 20
+qf 1w all 25
 qf 1w tg 30
 qf 10d tg 5
-qf 10d li 5
+qf 10d lj 5
 qf 2w all 50
 qf 3w hh 100
 qf 1m all 50
 ```
 
-Windows are `1d`, `2d`, `3d`, `1w`, `10d`, `2w`, `3w`, and `1m`. Sources are `all`, `hh`, `li` and `tg`.
-`SIZE` temporarily controls shortlist length without editing preferences. In all mode, HH/email runs
-first, followed by LinkedIn queue processing and read-only Telegram ingestion. Use `--force` only for
-another intentional HH fetch. Telegram checkpoints take precedence over the initial read window.
+The same arguments work with `uv run python -m job_assistant qf 1w lp 20`. Accepted windows are
+`1d`, `2d`, `3d`, `1w`, `10d`, `2w`, `3w` and `1m`. `SIZE` caps final ranked unique vacancies after history
+exclusion. It does not set the number of posts to read. Use `--force` only to allow another successful HH fetch.
 
-Quick fetch processes all pending LinkedIn jobs in the window and rechecks eligible candidates with
-`--since-days`. LinkedIn selection in quick fetch uses email receipt dates. Standalone
-`linkedin-fetch --recheck-shortlist` also accepts `--recheck-all-saved`.
+| Source | Collection |
+| --- | --- |
+| `hh` | HeadHunter only |
+| `lj` | LinkedIn Jobs queue and shortlist recheck. Deprecated `li` warns on stderr and runs this same stage once. |
+| `lp` | Bounded LinkedIn Posts search and verification using the dedicated browser profile |
+| `tg` | Read-only Telegram. Saved checkpoints take precedence over the initial window. |
+| `all` | HH/email, Jobs, Posts and Telegram in order. RVC stays excluded. |
 
-`output/combined_shortlist.md` is the canonical delivery. Use `shortlist --source hh|li|tg` to publish
-a single-source view from saved data or unscoped `shortlist` to include all available sources.
-Shared exports refresh `output/shortlist_hh.md`, `output/shortlist_li.md` and `output/shortlist_tg.md`.
+Jobs keeps the internal key `linkedin`, the existing queue, captures and `linkedin-*` commands. Quick fetch
+processes pending items within the window without a separate count limit, rechecks candidates with
+`--since-days` and uses email receipt dates for Jobs selection. Standalone `linkedin-fetch --recheck-shortlist`
+also accepts `--recheck-all-saved`. The Posts window always requires a confirmed publication date. Search
+coverage is bounded and the browser adapter has only been tested offline. See [Posts](docs/linkedin-posts.md)
+for local input, date evidence, failure handling and manual review.
+
+`output/combined_shortlist.md` is the canonical delivery. A single-source invocation limits it to that source,
+including matching merged vacancies. Use `shortlist --source hh|lj|lp|tg` to publish from saved data and
+`--since-days DAYS` for a dated view. Unscoped `shortlist` uses all saved sources. Shared exports also refresh
+`output/shortlist_hh.md`, `output/shortlist_li.md` (Jobs, historical filename), `output/shortlist_lp.md`
+and `output/shortlist_tg.md`. Posts needing clarification go to `output/linkedin_posts_review.md` outside
+the size limit and delivery history. The old `output/shortlist.md` is unused.
 
 Shortlist cards combine score, work format, language, salary and publication date on one line, and scoring reasons
 and matched signals on another. Role relevance and employment type remain in the structured exports but are omitted
@@ -115,8 +131,8 @@ An available source has a valid authoritative store with eligible records, wheth
 one. A failed, disabled or skipped refresh does not exclude its saved records from `all`. Missing stores contribute
 no records; damaged stores stop rebuilding. Fallback records have not necessarily been rechecked for freshness or continued availability.
 
-`qf all` runs HH/email, LinkedIn and Telegram independently. Source errors and LinkedIn protective stops are
-reported with their reasons; a LinkedIn stop ends that stage immediately, without retries or bypasses. Other
+`qf all` reports HH, email, LinkedIn Jobs, LinkedIn Posts and Telegram separately. A LinkedIn protective
+stop also skips any remaining browser stage for that profile. Other
 independent stages continue, then the final shortlist is built from valid saved stores. The console and final
 `run_summary.json` record each stage as `success`, `skipped` or `error`, with overall `status: partial` and exit code 1
 if any stage failed. With no errors the exit code is 0, including intentional skips. Source-specific `qf` uses the
@@ -142,7 +158,7 @@ can fill the shortlist. An empty report preserves history. These commands allow 
 
 ```bash
 uv run qf 1w all 20 --include-seen
-uv run python -m job_assistant shortlist --source li -n 20 --include-seen
+uv run python -m job_assistant shortlist --source lj -n 20 --include-seen
 uv run python -m job_assistant shortlist-deduplicated -n 20 --include-seen
 ```
 
@@ -183,9 +199,11 @@ Combined outputs under `output/` are derived data. They are rebuilt only from th
 
 - latest successful `output/headhunter_raw.json`;
 - LinkedIn records stored in `output/manual_imports.json` by the extension, explicit `linkedin-fetch`, or explicit manual import.
+- LinkedIn Posts observations and assessments in `output/linkedin_posts.json` from explicit search or local import.
 - Telegram records stored in `output/telegram_raw.json` by explicit `telegram-fetch` runs.
 
-Shared deduplication uses canonical URLs and source IDs, exact normalized descriptions, and company/title/location
+Posts use role identities and strong vacancy evidence. A shared post URL or matching title, company and
+location alone cannot merge them. For other sources, shared deduplication uses canonical URLs and source IDs, exact normalized descriptions, and company/title/location
 identity. The company/title/location key is sufficient on its own, even when URLs, IDs, or descriptions differ;
 the user accepts this tradeoff for otherwise indistinguishable titles. Text inside parentheses is part of the title.
 Another rule matches different-URL reposts when normalized company and title are exact and substantive descriptions
@@ -216,7 +234,7 @@ record is retained. Repeated imports keep one record per HH ID. These rules do n
 or complete-snapshot replacement, including a successful empty snapshot. Receipt-time ordering assumes a reliable
 local clock; HH publication dates are not used as update timestamps.
 
-Authoritative HH, manual/LinkedIn and Telegram stores are read strictly. Missing files are allowed on the first
+Authoritative HH, manual/LinkedIn Jobs, Posts and Telegram stores are read strictly. Missing files are allowed on the first
 run; existing malformed JSON, invalid record containers, incompatible source markers or invalid core fields stop
 processing with a content-free error. The original file stays in place, including when a replacement HH result is
 available. Existing wrapped/unwrapped records and legacy LinkedIn source markers remain supported. An HH record
@@ -260,7 +278,7 @@ journal is recovery state, not a substitute for backups.
 Use `--last day`, `--last 3-days`, `--last week`, `--last 10-days`, or `--last 2-weeks` with `fetch` or `fetch-all` for a quick
 publication-date window. HeadHunter receives the corresponding official API `period` value; on `fetch-all`, the email
 alert lookback uses the same window. Omitting `--last` preserves the configured HH behavior and the existing 30-day
-email lookback. LinkedIn remains queue-driven, while Telegram keeps its explicit `--since-days` option.
+email lookback. LinkedIn Jobs remains queue-driven, while Telegram keeps its explicit `--since-days` option.
 
 Permanent and dated employer exclusions are listed in [config/preferences.yaml](config/preferences.yaml).
 `until` is inclusive: the day after it, the temporary exclusion no longer blocks a vacancy. A dated entry
@@ -322,6 +340,11 @@ it does not run the separate JobAlerts reader. Collection windows and alert `--f
 reset application history. `--rescan` revisits matching messages and can resolve an older unmatched entry without
 changing identities that were already resolved. `--dry-run`
 writes nothing. Tests use synthetic messages and fake IMAP exclusively.
+
+## LinkedIn Posts
+
+Use `uv run qf 1w lp 20` for explicit collection or `uv run python -m job_assistant lp-import posts.jsonl` for
+local ingestion. The [Posts guide](docs/linkedin-posts.md) covers settings, sample JSONL and review commands.
 
 ## LinkedIn Capture
 
@@ -488,12 +511,13 @@ The alerts reader opens the configured mailbox read-only and uses `BODY.PEEK[]`.
 - Explicit Russia-only work-location restrictions are blocked (e.g. `удалённо (с территории РФ, UTC +3)`).
   A time zone alone or the employer’s city in HeadHunter is not a remote-work residence restriction.
 - Russian citizenship by itself is not blocked.
-- Explicit requirements for languages other than Russian, English, or Spanish are blocked.
+- Posts require a substantive RU/EN version and exclude mandatory third languages, including Spanish.
+- For other sources, explicit requirements for languages other than Russian, English, or Spanish are blocked.
   This includes fluency requirements such as “Fluent in German, both written and spoken,” even when the
   description itself is English. Requirements in either the full description or its requirements section are checked.
 - Mandatory advanced Spanish (C1/C2, fluent or native) is blocked; optional proficiency and alternatives satisfied
   by English are not mandatory Spanish requirements. The accepted description languages remain `en`, `ru`, `es`.
-- Vacancy descriptions must be identified as Russian, English, or Spanish (`languages.accepted: [en, ru, es]`).
+- Outside Posts, descriptions must be identified as Russian, English, or Spanish (`languages.accepted: [en, ru, es]`).
   This is a hard filter for every source, reapplied after deduplication. Unsupported, empty, or unidentified
   descriptions are excluded; an English title, requirements excerpt, or declared language cannot override the body.
   LinkedIn language checks isolate the description from page controls and the language-selector footer; captures

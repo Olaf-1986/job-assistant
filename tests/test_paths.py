@@ -13,6 +13,13 @@ def test_output_paths_preserve_configured_keys_and_filenames(tmp_path):
 
     expected_filenames = {
         "raw": outputs.raw_file,
+        "lp_store": "linkedin_posts.json",
+        "lp_decisions": "linkedin_posts_decisions.jsonl",
+        "lp_review": "linkedin_posts_review.md",
+        "lp_exchange": "linkedin_posts_cases.jsonl",
+        "lp_schema": "linkedin_posts_schema.json",
+        "lp_instructions": "linkedin_posts_instructions.txt",
+        "lp_shortlist": "shortlist_lp.md",
         "headhunter_shortlist": outputs.headhunter_shortlist_file,
         "linkedin_shortlist": outputs.linkedin_shortlist_file,
         "blocked": outputs.blocked_file,

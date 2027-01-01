@@ -68,6 +68,8 @@ def url_identity_keys(value: str | None) -> set[str]:
     # can be shared by many posts. Keep both as display/provenance links only.
     if host in {"t.me", "telegram.me", "www.t.me", "www.telegram.me"}:
         return set()
+    if host in {"linkedin.com", "www.linkedin.com", "m.linkedin.com"} and parts.path.startswith(("/feed/", "/posts/")):
+        return set()
     prefix, _, number = parts.path.rstrip("/").rpartition("/")
     if number.isdecimal():
         if host == "www.linkedin.com" and prefix == "/jobs/view":
@@ -86,6 +88,9 @@ def vacancy_identity_keys(vacancy: NormalizedVacancy) -> set[str]:
         keys.add(f"id:{vacancy.source}:{vacancy.source_id}")
     for source, ids in vacancy.source_ids.items():
         keys.update(f"id:{source}:{source_id}" for source_id in ids if source_id)
+    keys.update(vacancy.source_metadata.get("lp_keys", []))
+    if vacancy.source == "linkedin_posts":
+        return keys
     title = slugify_text(vacancy.title)
     company = slugify_text(vacancy.company)
     location = slugify_text(", ".join(vacancy.location_restrictions))
@@ -109,6 +114,8 @@ MIN_REPOST_WORDS = 40
 
 
 def repost_group(vacancy: NormalizedVacancy) -> str:
+    if vacancy.source == "linkedin_posts":
+        return ""
     company, title = slugify_text(vacancy.company), slugify_text(vacancy.title)
     return f"{company}/{title}" if company and title else ""
 
@@ -294,6 +301,16 @@ def _missing_linkedin_body(vacancy: NormalizedVacancy) -> bool:
 
 
 def merge_vacancies(left: NormalizedVacancy, right: NormalizedVacancy) -> NormalizedVacancy:
+    if "linkedin_posts" in (left.source, right.source):
+        # A post supplies an additional channel, never replacement job conditions.
+        if left.source == "linkedin_posts" and (
+            right.source != "linkedin_posts"
+            or (right.publication_date and left.publication_date and right.publication_date > left.publication_date)
+        ):
+            left, right = right, left
+        merged = _merge_vacancy_fields(left, right, keep_left_conditions=True)
+        merged.source_metadata.pop("conditions_selected_by", None)
+        return merged
     latest = _latest_conditions(left, right)
     if latest is right or (latest is None and _missing_linkedin_body(left) and not _missing_linkedin_body(right)):
         left, right = right, left
@@ -366,6 +383,10 @@ def _merge_vacancy_fields(
         **left.source_metadata,
         **{f"{right.source}:{key}": value for key, value in right_metadata.items()},
     }
+    for name in ("lp_keys", "lp_channels"):
+        values = [*left.source_metadata.get(name, []), *right.source_metadata.get(name, [])]
+        if values:
+            left.source_metadata[name] = [v for i, v in enumerate(values) if v not in values[:i]]
     if references:
         left.source_metadata["source_references"] = [
             reference for index, reference in enumerate(references) if reference not in references[:index]

@@ -39,6 +39,8 @@ def source_shortlist_candidates(
     linkedin_email_since: datetime | None = None,
 ) -> list[NormalizedVacancy]:
     attributed = [vacancy for vacancy in vacancies if source == vacancy.source or source in vacancy.sources]
+    if source == "linkedin_posts":
+        return [view for v in attributed if (view := post_view(v, published_since))]
     if source == "linkedin":
         projected = []
         for vacancy in attributed:
@@ -96,3 +98,52 @@ def _published_on_or_after(publication_date: datetime | None, cutoff: datetime) 
     if publication_date is None:
         return True
     return as_utc(publication_date) >= as_utc(cutoff)
+
+
+def post_view(v: NormalizedVacancy, since: datetime | None) -> NormalizedVacancy | None:
+    channels = [
+        c
+        for c in v.source_metadata.get("lp_channels", [])
+        if since is None or as_utc(datetime.fromisoformat(c["date"])) >= as_utc(since)
+    ]
+    if not channels:
+        return None
+    c = max(channels, key=lambda x: datetime.fromisoformat(x["date"]))
+    return v.model_copy(
+        update=dict(
+            source="linkedin_posts",
+            source_id=v.source_ids["linkedin_posts"][0],
+            source_url=c["url"],
+            apply_url=c["url"],
+            application_url=c["url"],
+            title=c["title"],
+            company=c["company"] or v.company,
+            work_mode=c["mode"],
+            location_restrictions=c["locations"],
+            detected_language=c["language"],
+            publication_date=datetime.fromisoformat(c["date"]),
+            source_metadata={**v.source_metadata, "lp_channels": channels},
+        )
+    )
+
+
+def combined_candidates(vacancies, published_since, linkedin_email_since):
+    for v in vacancies:
+        if not v.source_metadata.get("lp_channels"):
+            if (
+                linkedin_email_since is None
+                or v.source != "linkedin"
+                or _linkedin_email_on_or_after(v, linkedin_email_since)
+            ):
+                yield v
+            continue
+        post = post_view(v, published_since)
+        if v.source == "linkedin_posts" or (
+            v.source == "linkedin" and linkedin_email_since and not _linkedin_email_on_or_after(v, linkedin_email_since)
+        ):
+            if post:
+                yield post
+        else:
+            # Preserve the other sources' rules even if their LP copy is out of window.
+            channels = post.source_metadata["lp_channels"] if post else []
+            yield v.model_copy(update={"source_metadata": {**v.source_metadata, "lp_channels": channels}})

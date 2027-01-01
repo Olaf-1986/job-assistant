@@ -20,12 +20,13 @@ from .application_history import (
 from .config import Preferences
 from .errors import sanitize_error
 from .filters import REMOTE_LOCATION_WARNING, manual_location_blocks_shortlist
+from .lp_pipeline import PostBatch, prepare_posts
 from .models import BatchStats, NormalizedVacancy
 from .paths import output_paths
 from .publication import json_bytes, publish_files, recover_publication
 from .raw_store import read_raw_store, validate_raw_records
 from .salary import gross_tax_ratio, net_amount
-from .shortlist import is_shortlist_eligible, sorted_shortlist, source_shortlist_candidates
+from .shortlist import combined_candidates, is_shortlist_eligible, sorted_shortlist, source_shortlist_candidates
 from .shortlist_history import HISTORY_MARKER, ShortlistHistory, load_history_snapshot, shortlist_publication_deferred
 from .utils import ensure_directory, write_bytes
 
@@ -140,9 +141,12 @@ def export_all(
     history: ShortlistHistory | None = None,
     prepared_applications: ApplicationHistory | None = None,
     _authoritative_stores_validated: bool = False,
+    posts: PostBatch | None = None,
 ) -> dict[str, Any]:
     paths = output_paths(preferences)
     recover_publication(paths["dir"])
+    if posts is None:
+        posts = prepare_posts(preferences)
     if not _authoritative_stores_validated:
         read_raw_store(paths["raw"], "headhunter")
         read_raw_store(paths["manual_imports"], "manual")
@@ -160,13 +164,7 @@ def export_all(
             linkedin_email_since=linkedin_email_since,
         )
         if shortlist_source is not None
-        else [
-            vacancy
-            for vacancy in vacancies
-            if linkedin_email_since is None
-            or vacancy.source != "linkedin"
-            or source_shortlist_candidates([vacancy], "linkedin", linkedin_email_since=linkedin_email_since)
-        ]
+        else list(combined_candidates(vacancies, published_since, linkedin_email_since))
     )
     shortlist = sorted_shortlist(candidates, preferences.run.shortlist_size, include_seen=include_seen)
     blocked = sorted([v for v in vacancies if v.blocker], key=lambda item: item.score, reverse=True)
@@ -201,7 +199,7 @@ def export_all(
         summary["status"] = "partial" if any(stage.status == "error" for stage in stats.stages) else "success"
         summary["stages"] = [
             {
-                **stage.model_dump(),
+                **stage.model_dump(exclude={"metrics"} if stage.metrics is None else set()),
                 "reason": sanitize_error(stage.reason) if stage.reason else None,
             }
             for stage in stats.stages
@@ -214,17 +212,25 @@ def export_all(
         paths["role_review"]: _role_review_markdown(role_review).encode("utf-8"),
         paths["geography_review"]: _geography_review(vacancies),
     }
+    lp_files, lp_review_count = posts.outputs(paths, published_since)
+    files.update(lp_files)
+    summary["linkedin_posts_review_count"] = lp_review_count
+    summary["linkedin_posts_observed"] = len(posts.decisions)
+    summary["source_shortlist_counts"] = {}
     # Source views belong to the same publication, including empty views.
     for source, key in (
         ("headhunter", "headhunter_shortlist"),
         ("linkedin", "linkedin_shortlist"),
+        ("linkedin_posts", "lp_shortlist"),
         ("telegram", "telegram_shortlist"),
     ):
         attributed = source_shortlist_candidates(
             vacancies, source, published_since=published_since, linkedin_email_since=linkedin_email_since
         )
+        view = sorted_shortlist(attributed, preferences.run.shortlist_size, include_seen=include_seen)
+        summary["source_shortlist_counts"][source] = len(view)
         files[paths[key]] = _shortlist_markdown(
-            sorted_shortlist(attributed, preferences.run.shortlist_size, include_seen=include_seen),
+            view,
             notes=application_notes,
         ).encode("utf-8")
     files.update(application_files)
@@ -235,7 +241,11 @@ def export_all(
             )
         )
         files[paths["summary"]] = json_bytes(summary)
-    publish_files(paths["dir"], files, expected_digests={paths["shortlist_history"]: history.original_digest})
+    publish_files(
+        paths["dir"],
+        files,
+        expected_digests={paths["shortlist_history"]: history.original_digest, paths["lp_store"]: posts.digest},
+    )
     return summary
 
 
@@ -353,6 +363,16 @@ def _shortlist_markdown(vacancies: list[NormalizedVacancy], *, notes: list[str] 
         )
         if warnings and not shared_warnings:
             lines.append(f"- Warnings: {'; '.join(warnings)}")
+        channels = vacancy.source_metadata.get("lp_channels", [])
+        if channels:
+            lines.append("- Sources: " + ", ".join(vacancy.sources))
+        for channel in channels:
+            methods = ", ".join(channel["methods"])
+            lines.append(
+                f"- [LinkedIn Post]({channel['url']}) · {channel['date'][:10]} · "
+                f"{channel['mode']} · {', '.join(channel['locations'])} · Apply: {methods} · "
+                f"visible at {channel['checked']}"
+            )
         telegram_channels, telegram_posts = _telegram_sources(vacancy)
         telegram_references = []
         if telegram_channels:

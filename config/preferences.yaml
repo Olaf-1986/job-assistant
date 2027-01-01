@@ -48,6 +48,12 @@ sources:
     enabled: true
     mode: manual_or_explicit_playwright
     manual_run_only: true
+  linkedin_posts:
+    enabled: true
+    mode: explicit_posts
+    queries_per_run: 2
+    pages_per_query: 1
+    max_posts: 10
   telegram:
     enabled: true
     mode: user_api_read_only

@@ -20,6 +20,7 @@ from job_assistant.cli import (
     fetch,
     fetch_all,
     linkedin_fetch,
+    linkedin_posts_fetch,
     qf_app,
     quick_fetch,
     shortlist,
@@ -51,7 +52,7 @@ def test_quick_fetch_window_aliases(window, days):
     assert QuickWindow(window).days == days
 
 
-@pytest.mark.parametrize("source, stage", [("tg", telegram_fetch), ("li", linkedin_fetch)])
+@pytest.mark.parametrize("source, stage", [("tg", telegram_fetch), ("lj", linkedin_fetch)])
 def test_quick_fetch_ten_days_scopes_collection_and_publication(source, stage):
     calls = []
 
@@ -89,7 +90,13 @@ def test_quick_fetch_all_composes_explicit_source_workflows():
 
     quick_fetch(RecordingContext(), QuickWindow.three_days, QuickSource.all, 25, False)
 
-    assert [callback for callback, _ in calls] == [fetch_all, linkedin_fetch, telegram_fetch, shortlist]
+    assert [callback for callback, _ in calls] == [
+        fetch_all,
+        linkedin_fetch,
+        linkedin_posts_fetch,
+        telegram_fetch,
+        shortlist,
+    ]
     assert calls[0][1]["last"].days == 3
     assert calls[1][1]["limit"] is None
     assert calls[1][1]["recheck_shortlist"] is True
